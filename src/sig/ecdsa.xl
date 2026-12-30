@@ -7,9 +7,11 @@ from "../bignum" import montMul, montSquare, montTo, montFrom, montInverse, modA
 from "../bignum" import bnZero, bnIsZero, bnEqual, bnBelow, bnMove, bnAdd, bnSub, bnFromBytes, bnToBytes
 from "../field/curve" import Curve, COORDINATE, POINT, curveP256, curveP384, curveP521, curveSecp256k1
 from "../field/curve" import multiply, multiplyBase, multiplyBoth, affine, readPoint, isInfinity
+from "../field/curve" import keyTableLimbs, prepareKey, multiplyBothWith
 from "../hash/digest" import digestLen
 from "../hash/mac" import hmac
 from "std/random/entropy" import randomBytes
+from "std" import Vec, Option
 
 export define ECDSA_P256 = 1
 export define ECDSA_P384 = 2
@@ -134,12 +136,48 @@ export fn ecdsaSignDeterministic(curve: i32, d: *u8, alg: i32, hash: *u8, r: *u8
 export fn ecdsaVerify(curve: i32, qx: *u8, qy: *u8, hash: *u8, hlen: usize, r: *u8, s: *u8) -> bool {
     local c = curveOf(curve)
     if c == nil { return false }
+    local q: [u64; POINT] = [0; POINT]
+    if !readPoint(c, &q[0], qx, qy) { return false }
+    return holds(c, hash, hlen, r, s, |sum, u, v| multiplyBoth(c, sum, u, v, &q[0]))
+}
+
+/// A public key, prepared once for any number of signatures: `ecdsaVerifyWith` takes less than half the time of `ecdsaVerify`. Making it
+/// costs about as much as two verifications, and it holds a table: 13 KiB for P-256 and secp256k1, 30 KiB for P-384, 61 KiB for P-521. It
+/// does not change afterwards, so several threads may use one.
+export class EcdsaPublicKey {
+    curve: *Curve
+    table: Vec<u64>
+
+    fn init(self, curve: *Curve, point: *u64) {
+        self.curve = curve
+        self.table = Vec<u64>()
+        for _ in 0..keyTableLimbs(curve) { self.table.push(0) }
+        prepareKey(curve, self.table.get(0), point)
+    }
+}
+
+/// Prepares the public key (`qx`, `qy`) on `curve`. None when the curve is unknown or the point is not on it.
+export fn ecdsaPublicKey(curve: i32, qx: *u8, qy: *u8) -> Option<EcdsaPublicKey> {
+    local c = curveOf(curve)
+    if c == nil { return Option.None }
+    local q: [u64; POINT] = [0; POINT]
+    if !readPoint(c, &q[0], qx, qy) { return Option.None }
+    return Option.Some(EcdsaPublicKey(c, &q[0]))
+}
+
+/// `ecdsaVerify` with a prepared key.
+export fn ecdsaVerifyWith(key: *EcdsaPublicKey, hash: *u8, hlen: usize, r: *u8, s: *u8) -> bool {
+    local c = key.curve
+    local table = key.table.get(0)
+    return holds(c, hash, hlen, r, s, |sum, u, v| multiplyBothWith(c, sum, u, v, table))
+}
+
+/// Whether (`r`, `s`) signs the hash, for the public key q with which `multiply(sum, u, v)` writes u G + v q to `sum`.
+fn holds<F: fn(*u64, *u64, *u64)>(c: *Curve, hash: *u8, hlen: usize, r: *u8, s: *u8, multiply: F) -> bool {
     local n = c.n
     local rl: [u64; COORDINATE] = [0; COORDINATE]
     local sl: [u64; COORDINATE] = [0; COORDINATE]
     if !readScalar(c, &rl[0], r) || !readScalar(c, &sl[0], s) { return false }
-    local q: [u64; POINT] = [0; POINT]
-    if !readPoint(c, &q[0], qx, qy) { return false }
 
     // u = e / s and v = r / s mod the order: one factor in Montgomery form gives a plain product.
     local o = &c.order
@@ -151,7 +189,7 @@ export fn ecdsaVerify(curve: i32, qx: *u8, qy: *u8, hash: *u8, hlen: usize, r: *
     montMul(o, &u[0], &u[0], &sl[0])
     montMul(o, &v[0], &rl[0], &sl[0])
     local point: [u64; POINT] = [0; POINT]
-    multiplyBoth(c, &point[0], &u[0], &v[0], &q[0])
+    multiply(&point[0], &u[0], &v[0])
     if isInfinity(c, &point[0]) { return false }
 
     // The affine x of the point is r mod the order: it is r, or r + the order when that is below the prime. x = X / Z^2 is compared

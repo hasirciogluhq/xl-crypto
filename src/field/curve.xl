@@ -372,43 +372,47 @@ fn addDigits(c: *Curve, r: *u64, k: *u64, odd: usize) {
 /// Fills the table of the base point at the first use of a curve.
 fn prepareBase(c: *Curve) {
     if c == &p256 {
-        onceRun(&tabledP256, || fillBase(&p256))
+        onceRun(&tabledP256, || fillMultiples(&p256, p256.multiples, &p256.base[0], 2))
     } else if c == &p384 {
-        onceRun(&tabledP384, || fillBase(&p384))
+        onceRun(&tabledP384, || fillMultiples(&p384, p384.multiples, &p384.base[0], 2))
     } else if c == &p521 {
-        onceRun(&tabledP521, || fillBase(&p521))
+        onceRun(&tabledP521, || fillMultiples(&p521, p521.multiples, &p521.base[0], 2))
     } else {
-        onceRun(&tabledSecp256k1, || fillBase(&secp256k1))
+        onceRun(&tabledSecp256k1, || fillMultiples(&secp256k1, secp256k1.multiples, &secp256k1.base[0], 2))
     }
 }
 
 /// Rows of the table that are made affine together, with one inversion.
 define TOGETHER = 4
 
-fn fillBase(c: *Curve) {
+/// The rows of a table with one row for `every` digits of a scalar.
+fn rowsFor(c: *Curve, every: usize) -> usize { return (digits(c) + every - 1) / every }
+
+/// Fills `out` with affine points, 16 a row: row i has 1 to 16 times 2^(5 every i) p, for a point p that is not infinity.
+fn fillMultiples(c: *Curve, out: *u64, p: *u64, every: usize) {
     local n = c.n
     local affinePoint = 2 * n
     local point = 3 * n
     local row: [u64; MULTIPLES * POINT] = [0; MULTIPLES * POINT]
     local first: [u64; POINT] = [0; POINT]
     local zs: [u64; TOGETHER * MULTIPLES * COORDINATE] = [0; TOGETHER * MULTIPLES * COORDINATE]
-    bnCopy(&first[0], &c.base[0], point)
-    local rows = (digits(c) + 1) / 2
+    bnCopy(&first[0], p, point)
+    local rows = rowsFor(c, every)
     local waiting: usize = 0
     for i in 0..rows {
         multiplesOf(c, &row[0], &first[0])
         for e in 0..MULTIPLES as usize {
-            bnCopy(&c.multiples[(i * MULTIPLES + e) * affinePoint], &row[e * point], affinePoint)
+            bnCopy(&out[(i * MULTIPLES + e) * affinePoint], &row[e * point], affinePoint)
             bnCopy(&zs[(waiting * MULTIPLES + e) * n], &row[e * point + affinePoint], n)
         }
         waiting++
         if waiting == TOGETHER || i + 1 == rows {
-            makeAffine(c, &c.multiples[(i + 1 - waiting) * MULTIPLES * affinePoint], &zs[0], waiting * MULTIPLES)
+            makeAffine(c, &out[(i + 1 - waiting) * MULTIPLES * affinePoint], &zs[0], waiting * MULTIPLES)
             waiting = 0
         }
-        // The next row starts at 1024 times this one, 64 times its last point.
+        // The last point of this row is 2^4 times its first.
         bnCopy(&first[0], &row[(MULTIPLES - 1) * point], point)
-        for _ in 0..6 { double(c, &first[0], &first[0]) }
+        for _ in 0..WINDOW * every - 4 { double(c, &first[0], &first[0]) }
     }
 }
 
@@ -468,23 +472,46 @@ export fn multiplyBoth(c: *Curve, r: *u64, u: *u64, v: *u64, p: *u64) {
             negate(&c.field, &twice[n], d < 0 ? 1 : 0)
             add(c, r, &twice[0])
         }
-        if i == WINDOW { addPublicDigits(c, r, u, 1) }
+        if i == WINDOW { addPublicDigits(c, r, u, c.multiples, 1, 2) }
     }
-    addPublicDigits(c, r, u, 0)
+    addPublicDigits(c, r, u, c.multiples, 0, 2)
 }
 
-/// `addDigits` for a public scalar: goes straight to the entry, and leaves out the zeros.
-fn addPublicDigits(c: *Curve, r: *u64, k: *u64, odd: usize) {
+/// The digits of a scalar for one row of the table of a public key. More rows would save doublings, 5 for each digit here, and cost memory.
+define KEY_EVERY = 4
+
+/// The limbs of the table that `prepareKey` makes.
+export fn keyTableLimbs(c: *Curve) -> usize { return rowsFor(c, KEY_EVERY) * MULTIPLES * 2 * c.n }
+
+/// Fills the table of the public point p, which is not infinity, for `multiplyBothWith`.
+export fn prepareKey(c: *Curve, table: *u64, p: *u64) { fillMultiples(c, table, p, KEY_EVERY) }
+
+/// `multiplyBoth` with the table of p in place of p: 15 doublings in place of one for each bit.
+export fn multiplyBothWith(c: *Curve, r: *u64, u: *u64, v: *u64, table: *u64) {
+    prepareBase(c)
+    bnZero(r, 3 * c.n)
+    local i: usize = KEY_EVERY
+    while i > 0 {
+        i--
+        for _ in 0..WINDOW { double(c, r, r) }
+        addPublicDigits(c, r, v, table, i, KEY_EVERY)
+        if i < 2 { addPublicDigits(c, r, u, c.multiples, i, 2) }
+    }
+}
+
+/// Adds the terms of digit `first` and each `every`-th after it, without the factor of digit `first`, from the table with that many digits
+/// for a row. For a public scalar: goes straight to the entry, and leaves out the zeros.
+fn addPublicDigits(c: *Curve, r: *u64, k: *u64, table: *u64, first: usize, every: usize) {
     local n = c.n
     local term: [u64; 2 * COORDINATE] = [0; 2 * COORDINATE]
-    local i = odd
+    local i = first
     while i < digits(c) {
         local (size, negative) = digitAt(k, n, i)
         if size != 0 {
-            bnCopy(&term[0], &c.multiples[(i / 2 * MULTIPLES + size as usize - 1) * 2 * n], 2 * n)
+            bnCopy(&term[0], &table[(i / every * MULTIPLES + size as usize - 1) * 2 * n], 2 * n)
             negate(&c.field, &term[n], negative)
             addAffine(c, r, &term[0], 0)
         }
-        i += 2
+        i += every
     }
 }

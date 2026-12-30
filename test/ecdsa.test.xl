@@ -1,14 +1,17 @@
 // ECDSA and ECDH on all four curves: the signatures of RFC 6979 appendix A.2 (https://www.rfc-editor.org/rfc/rfc6979#appendix-A.2), keys,
 // secrets and signatures that OpenSSL made, the group law where the formulas have their exceptions, and refused input.
-from "../src/sig/ecdsa" import ecdsaSign, ecdsaSignDeterministic, ecdsaVerify, ecdhPublicKey, ecdhShared, ecdsaKeypair
+from "../src/sig/ecdsa" import ecdsaVerify, ecdsaVerifyWith, ecdsaPublicKey
+from "../src/sig/ecdsa" import ecdsaSign, ecdsaSignDeterministic, ecdhPublicKey, ecdhShared, ecdsaKeypair
 from "../src/sig/ecdsa" import ECDSA_P256, ECDSA_P384, ECDSA_P521, ECDSA_SECP256K1
 from "../src/field/curve" import Curve, POINT, COORDINATE, curveP256, curveP384, curveP521, curveSecp256k1
 from "../src/field/curve" import multiply, multiplyBase, multiplyBoth, affine, isInfinity
+from "../src/field/curve" import keyTableLimbs, prepareKey, multiplyBothWith
 from "../src/field/digits" import sparseDigits
 from "../src/bignum" import bnEqual, bnSub, bnCopy, bnToBytes
 from "../src/field/limbs" import addCarry
 from "../src/hash/digest" import digest, digestLen, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
+from "std" import Option, Vec
 
 fn hexVal(c: u8) -> u8 { return c >= b'a' ? c - b'a' + 10 : c - b'0' }
 
@@ -21,6 +24,18 @@ fn same(a: *u8, text: str) -> bool {
     unhex(text, &want[0])
     for i in 0..text.len / 2 { if a[i] != want[i] { return false } }
     return true
+}
+
+/// `ecdsaVerify`, whose answer a prepared key has to give too.
+fn verify(curve: i32, qx: *u8, qy: *u8, hash: *u8, hlen: usize, r: *u8, s: *u8) -> bool {
+    local once = ecdsaVerify(curve, qx, qy, hash, hlen, r, s)
+    local prepared = false
+    switch ecdsaPublicKey(curve, qx, qy) {
+        case Option.Some(key) { prepared = ecdsaVerifyWith(&key, hash, hlen, r, s) }
+        case Option.None { }
+    }
+    if once != prepared { panic("a prepared key gives another answer") }
+    return once
 }
 
 /// The public key of d, and the secret that d shares with the peer.
@@ -48,27 +63,27 @@ fn signedElsewhere(t: *T, curve: i32, x: str, y: str, r: str, s: str) {
     unhex(r, &a[0])
     unhex(s, &b[0])
     digest(DIGEST_SHA512, "sample", 6, &h[0])
-    expect(t, ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "a signature of OpenSSL")
+    expect(t, verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "a signature of OpenSSL")
     h[0] ^= 1
-    expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "another hash")
+    expect(t, !verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "another hash")
     h[0] ^= 1
     for part in [&a[0], &b[0], &qx[0], &qy[0]] {
         local whole: [u8; 66] = [0; 66]
         local p = *part
         for i in 0..size { whole[i] = p[i] }
         p[size - 1] ^= 1
-        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "one bit changed")
+        expect(t, !verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "one bit changed")
         for i in 0..size { p[i] = 0 }
-        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "0")
+        expect(t, !verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "0")
         local c = curveOf(curve)
         local limit = p == &a[0] || p == &b[0] ? &c.order.m[0] : &c.field.m[0]
         bnToBytes(limit, c.n, p, size)
-        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "the order or the prime")
+        expect(t, !verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "the order or the prime")
         for i in 0..size { p[i] = 0xff }
-        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "all ones")
+        expect(t, !verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "all ones")
         for i in 0..size { p[i] = whole[i] }
     }
-    expect(t, ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "and right again")
+    expect(t, verify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "and right again")
 }
 
 fn deterministic(t: *T, curve: i32, d: str, alg: i32, message: str, r: str, s: str) {
@@ -82,7 +97,7 @@ fn deterministic(t: *T, curve: i32, d: str, alg: i32, message: str, r: str, s: s
     digest(alg, &message[0], message.len, &h[0])
     expect(t, ecdsaSignDeterministic(curve, &key[0], alg, &h[0], &a[0], &b[0]) && same(&a[0], r) && same(&b[0], s), "RFC 6979")
     ecdhPublicKey(curve, &key[0], &x[0], &y[0])
-    expect(t, ecdsaVerify(curve, &x[0], &y[0], &h[0], digestLen(alg), &a[0], &b[0]), "and it holds")
+    expect(t, verify(curve, &x[0], &y[0], &h[0], digestLen(alg), &a[0], &b[0]), "and it holds")
 }
 
 fn curveOf(id: i32) -> *Curve {
@@ -267,6 +282,9 @@ fn groupLaw(t: *T) {
     local want: [u64; POINT] = [0; POINT]
     for id in [ECDSA_P256, ECDSA_P384, ECDSA_P521, ECDSA_SECP256K1] {
         local c = curveOf(*id)
+        local table = Vec<u64>()
+        for _ in 0..keyTableLimbs(c) { table.push(0) }
+        prepareKey(c, table.get(0), &c.base[0])
         for a in SMALL {
             small(c, &u[0], *a, false)
             multiplyBase(c, &want[0], &u[0])
@@ -285,12 +303,17 @@ fn groupLaw(t: *T) {
                 small(c, &u[0], *a + *b, false)
                 multiplyBase(c, &want[0], &u[0])
                 expect(t, equalPoints(c, &got[0], &want[0]), "a sum")
+                small(c, &u[0], *a, false)
+                multiplyBothWith(c, &got[0], &u[0], &v[0], table.get(0))
+                expect(t, equalPoints(c, &got[0], &want[0]), "a sum by the table")
             }
             if *a > 0 {
                 small(c, &u[0], *a, false)
                 small(c, &v[0], *a, true)
                 multiplyBoth(c, &got[0], &u[0], &v[0], &c.base[0])
                 expect(t, isInfinity(c, &got[0]), "opposite points")
+                multiplyBothWith(c, &got[0], &u[0], &v[0], table.get(0))
+                expect(t, isInfinity(c, &got[0]), "opposite points by the table")
             }
         }
     }
@@ -341,7 +364,7 @@ fn refused(t: *T) {
         for i in 0..c.size { good[i] = i as u8 }
         expect(t, ecdsaKeypair(*id, &d[0], &x[0], &y[0]), "a key")
         expect(t, ecdsaSign(*id, &d[0], &h[0], 32, &good[0], &r[0], &s[0]), "sign")
-        expect(t, ecdsaVerify(*id, &x[0], &y[0], &h[0], 32, &r[0], &s[0]), "verify")
+        expect(t, verify(*id, &x[0], &y[0], &h[0], 32, &r[0], &s[0]), "verify")
         bnToBytes(&c.order.m[0], c.n, &d[0], c.size)
         expect(t, !ecdhPublicKey(*id, &d[0], &x[0], &y[0]) && !ecdsaSign(*id, &d[0], &h[0], 32, &good[0], &r[0], &s[0])
             && !ecdsaSign(*id, &good[0], &h[0], 32, &d[0], &r[0], &s[0]), "the order is no scalar")
@@ -350,7 +373,7 @@ fn refused(t: *T) {
             && !ecdsaSign(*id, &good[0], &h[0], 32, &d[0], &r[0], &s[0]), "nor is 0")
         expect(t, !ecdhShared(*id, &good[0], &d[0], &d[0], &r[0]), "(0, 0) is not on the curve")
     }
-    expect(t, !ecdsaVerify(9, &x[0], &y[0], &h[0], 32, &r[0], &s[0]) && !ecdhPublicKey(0, &good[0], &x[0], &y[0]), "no such curve")
+    expect(t, !verify(9, &x[0], &y[0], &h[0], 32, &r[0], &s[0]) && !ecdhPublicKey(0, &good[0], &x[0], &y[0]), "no such curve")
 }
 
 @entry fn main() -> i32 {
