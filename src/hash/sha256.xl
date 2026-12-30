@@ -1,6 +1,12 @@
-// hash/sha256: SHA-256 (FIPS 180-4). One-shot `sha256(data, n, out)` with a 32-byte digest, and a
-// streaming `Sha256` state (init / update / final; copy the struct to snapshot a running hash).
-// Pure xl, no tables outside `K`, no allocation.
+// hash/sha256: SHA-256 and SHA-224 (FIPS 180-4). One-shot `sha256(data, n, out)` with a 32-byte digest, and a streaming
+// `Sha256` state (init / update / final; copy the struct to snapshot a running hash). The compression uses the SHA
+// instructions of arm64 and x86-64 when the processor has them. Nothing allocates.
+from "cpu" import hasSha256
+from "../bytes" import copyBytes
+
+const BLOCK: usize = 64
+/// Where the length field of the last block starts.
+const LENGTH_AT: usize = 56
 
 global K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -13,59 +19,184 @@ global K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
 ]
 
-fn rotr(x: u32, n: u32) -> u32 {
-    return (x >> n) | (x << (32 - n))
+/// The big-endian word at `p`.
+fn load(p: *u8) -> u32 {
+    return ((p[0] as u32) << 24) | ((p[1] as u32) << 16) | ((p[2] as u32) << 8) | (p[3] as u32)
 }
 
-/// Compresses one 64-byte block into `h[0..8]`.
-fn block(h: *u32, p: *u8) {
+/// Folds `n` blocks at `p` into `h`, on any processor.
+fn foldPortable(h: *u32, p: *u8, n: usize) {
     local w: [u32; 64] = [0; 64]
-    local i: usize = 0
-    while i < 16 {
-        w[i] = ((p[i * 4] as u32) << 24) | ((p[i * 4 + 1] as u32) << 16) |
-               ((p[i * 4 + 2] as u32) << 8) | (p[i * 4 + 3] as u32)
-        i = i + 1
+    for b in 0..n {
+        local at: *u8 = &p[b * BLOCK]
+        for i in 0..16 as usize { w[i] = load(&at[i * 4]) }
+        for i in 16..64 as usize {
+            local x = w[i - 15]
+            local y = w[i - 2]
+            local s0: u32 = __builtin_rotateRight(x, 7) ^ __builtin_rotateRight(x, 18) ^ (x >> 3)
+            local s1: u32 = __builtin_rotateRight(y, 17) ^ __builtin_rotateRight(y, 19) ^ (y >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+        }
+        local (a, b0, c, d) = (h[0], h[1], h[2], h[3])
+        local (e, f, g, last) = (h[4], h[5], h[6], h[7])
+        for i in 0..64 as usize {
+            local s1: u32 = __builtin_rotateRight(e, 6) ^ __builtin_rotateRight(e, 11) ^ __builtin_rotateRight(e, 25)
+            local t1: u32 = last + s1 + (g ^ (e & (f ^ g))) + K[i] + w[i]
+            local s0: u32 = __builtin_rotateRight(a, 2) ^ __builtin_rotateRight(a, 13) ^ __builtin_rotateRight(a, 22)
+            local t2: u32 = s0 + ((a & b0) | (c & (a | b0)))
+            last = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b0
+            b0 = a
+            a = t1 + t2
+        }
+        h[0] += a
+        h[1] += b0
+        h[2] += c
+        h[3] += d
+        h[4] += e
+        h[5] += f
+        h[6] += g
+        h[7] += last
     }
-    while i < 64 {
-        local s0: u32 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
-        local s1: u32 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1
-        i = i + 1
+}
+
+#if arch == "aarch64"
+
+/// Folds `n >= 1` blocks at `p` into `h` with `sha256h` and `sha256su`: sixteen groups of four rounds each.
+/// https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/SHA256H--SHA256-hash-update--part-1--
+fn foldHardware(h: *u32, p: *u8, n: usize) {
+    local k: *u32 = &K[0]
+    __builtin_asm("""
+        ld1 {v0.4s, v1.4s}, [x0]
+        2:
+        mov v2.16b, v0.16b
+        mov v3.16b, v1.16b
+        ld1 {v16.16b-v19.16b}, [x1], #64
+        rev32 v16.16b, v16.16b
+        rev32 v17.16b, v17.16b
+        rev32 v18.16b, v18.16b
+        rev32 v19.16b, v19.16b
+        mov x4, x2
+        mov w5, #4
+        1:
+        ld1 {v20.4s-v23.4s}, [x4], #64
+        add v4.4s, v20.4s, v16.4s
+        mov v5.16b, v0.16b
+        sha256su0 v16.4s, v17.4s
+        sha256h q0, q1, v4.4s
+        sha256h2 q1, q5, v4.4s
+        sha256su1 v16.4s, v18.4s, v19.4s
+        add v4.4s, v21.4s, v17.4s
+        mov v5.16b, v0.16b
+        sha256su0 v17.4s, v18.4s
+        sha256h q0, q1, v4.4s
+        sha256h2 q1, q5, v4.4s
+        sha256su1 v17.4s, v19.4s, v16.4s
+        add v4.4s, v22.4s, v18.4s
+        mov v5.16b, v0.16b
+        sha256su0 v18.4s, v19.4s
+        sha256h q0, q1, v4.4s
+        sha256h2 q1, q5, v4.4s
+        sha256su1 v18.4s, v16.4s, v17.4s
+        add v4.4s, v23.4s, v19.4s
+        mov v5.16b, v0.16b
+        sha256su0 v19.4s, v16.4s
+        sha256h q0, q1, v4.4s
+        sha256h2 q1, q5, v4.4s
+        sha256su1 v19.4s, v17.4s, v18.4s
+        subs w5, w5, #1
+        b.ne 1b
+        add v0.4s, v0.4s, v2.4s
+        add v1.4s, v1.4s, v3.4s
+        subs x3, x3, #1
+        b.ne 2b
+        st1 {v0.4s, v1.4s}, [x0]
+        """, in("x0") h, inout("x1") p, in("x2") k, inout("x3") n, clobber("x4"), clobber("x5"), clobber("memory"))
+}
+
+#elif arch == "x86_64"
+
+/// Folds `n >= 1` blocks at `p` into `h` with `sha256rnds2`: sixteen groups of four rounds each. The processor wants the
+/// state as the words ABEF (xmm1) and CDGH (xmm2); xmm3 to xmm6 hold the last sixteen words of the message.
+/// https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sha-extensions.html
+fn foldHardware(h: *u32, p: *u8, n: usize) {
+    local k: *u32 = &K[0]
+    local order: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12]
+    local mask: *u8 = &order[0]
+    __builtin_asm("""
+        movdqu xmm10, xmmword ptr [r8]
+        movdqu xmm1, xmmword ptr [rdi]
+        movdqu xmm2, xmmword ptr [rdi + 16]
+        pshufd xmm1, xmm1, 0xb1
+        pshufd xmm2, xmm2, 0x1b
+        movdqa xmm7, xmm1
+        palignr xmm1, xmm2, 8
+        pblendw xmm2, xmm7, 0xf0
+        2:
+        movdqu xmm3, xmmword ptr [rsi]
+        movdqu xmm4, xmmword ptr [rsi + 16]
+        movdqu xmm5, xmmword ptr [rsi + 32]
+        movdqu xmm6, xmmword ptr [rsi + 48]
+        pshufb xmm3, xmm10
+        pshufb xmm4, xmm10
+        pshufb xmm5, xmm10
+        pshufb xmm6, xmm10
+        movdqa xmm8, xmm1
+        movdqa xmm9, xmm2
+        mov r9, rdx
+        mov eax, 16
+        1:
+        movdqu xmm0, xmmword ptr [r9]
+        paddd xmm0, xmm3
+        sha256rnds2 xmm2, xmm1
+        pshufd xmm0, xmm0, 0x0e
+        sha256rnds2 xmm1, xmm2, xmm0
+        movdqa xmm7, xmm6
+        palignr xmm7, xmm5, 4
+        sha256msg1 xmm3, xmm4
+        paddd xmm3, xmm7
+        sha256msg2 xmm3, xmm6
+        movdqa xmm7, xmm3
+        movdqa xmm3, xmm4
+        movdqa xmm4, xmm5
+        movdqa xmm5, xmm6
+        movdqa xmm6, xmm7
+        add r9, 16
+        dec eax
+        jnz 1b
+        paddd xmm1, xmm8
+        paddd xmm2, xmm9
+        add rsi, 64
+        dec rcx
+        jnz 2b
+        pshufd xmm1, xmm1, 0x1b
+        pshufd xmm2, xmm2, 0xb1
+        movdqa xmm7, xmm1
+        pblendw xmm1, xmm2, 0xf0
+        palignr xmm2, xmm7, 8
+        movdqu xmmword ptr [rdi], xmm1
+        movdqu xmmword ptr [rdi + 16], xmm2
+        """, in("rdi") h, inout("rsi") p, in("rdx") k, inout("rcx") n, in("r8") mask, clobber("rax"), clobber("r9"),
+        clobber("xmm0"), clobber("xmm1"), clobber("xmm2"), clobber("xmm3"), clobber("xmm4"), clobber("xmm5"),
+        clobber("xmm6"), clobber("xmm7"), clobber("xmm8"), clobber("xmm9"), clobber("xmm10"), clobber("memory"))
+}
+
+#endif
+
+/// Folds `n` blocks of 64 bytes at `p` into `h`.
+fn fold(h: *u32, p: *u8, n: usize) {
+    if n == 0 { return }
+#if arch == "aarch64" || arch == "x86_64"
+    if hasSha256() {
+        foldHardware(h, p, n)
+        return
     }
-    local a: u32 = h[0]
-    local b: u32 = h[1]
-    local c: u32 = h[2]
-    local d: u32 = h[3]
-    local e: u32 = h[4]
-    local f: u32 = h[5]
-    local g: u32 = h[6]
-    local hh: u32 = h[7]
-    i = 0
-    while i < 64 {
-        local S1: u32 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
-        local ch: u32 = (e & f) ^ (~e & g)
-        local t1: u32 = hh + S1 + ch + K[i] + w[i]
-        local S0: u32 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
-        local maj: u32 = (a & b) ^ (a & c) ^ (b & c)
-        local t2: u32 = S0 + maj
-        hh = g
-        g = f
-        f = e
-        e = d + t1
-        d = c
-        c = b
-        b = a
-        a = t1 + t2
-        i = i + 1
-    }
-    h[0] = h[0] + a
-    h[1] = h[1] + b
-    h[2] = h[2] + c
-    h[3] = h[3] + d
-    h[4] = h[4] + e
-    h[5] = h[5] + f
-    h[6] = h[6] + g
-    h[7] = h[7] + hh
+#endif
+    foldPortable(h, p, n)
 }
 
 /// Streaming SHA-256 state. A plain struct copy (`*a = *b`) snapshots a running hash.
@@ -77,63 +208,48 @@ export struct Sha256 {
 }
 
 export fn sha256Init(s: *Sha256) {
-    s.h[0] = 0x6a09e667
-    s.h[1] = 0xbb67ae85
-    s.h[2] = 0x3c6ef372
-    s.h[3] = 0xa54ff53a
-    s.h[4] = 0x510e527f
-    s.h[5] = 0x9b05688c
-    s.h[6] = 0x1f83d9ab
-    s.h[7] = 0x5be0cd19
+    s.h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
     s.used = 0
     s.total = 0
 }
 
 export fn sha256Update(s: *Sha256, data: *u8, n: usize) {
-    s.total = s.total + (n as u64)
-    local i: usize = 0
-    while i < n {
-        s.buf[s.used] = data[i]
-        s.used = s.used + 1
-        i = i + 1
-        if s.used == 64 {
-            block(&s.h[0], &s.buf[0])
-            s.used = 0
-        }
+    if n == 0 { return }
+    s.total += n as u64
+    local at: usize = 0
+    if s.used > 0 {
+        at = BLOCK - s.used
+        if at > n { at = n }
+        copyBytes(&s.buf[s.used], data, at)
+        s.used += at
+        if s.used < BLOCK { return }
+        fold(&s.h[0], &s.buf[0], 1)
+        s.used = 0
     }
+    local whole = (n - at) / BLOCK
+    fold(&s.h[0], &data[at], whole)
+    at += whole * BLOCK
+    s.used = n - at
+    copyBytes(&s.buf[0], &data[at], s.used)
 }
 
 /// Finishes a copy of the state: `s` itself keeps absorbing afterwards.
 export fn sha256Final(s: *Sha256, out: *u8) {
-    local c: Sha256 = *s
-    local bits: u64 = c.total << 3
-    c.buf[c.used] = 0x80
-    c.used = c.used + 1
-    if c.used > 56 {
-        while c.used < 64 {
-            c.buf[c.used] = 0
-            c.used = c.used + 1
-        }
-        block(&c.h[0], &c.buf[0])
-        c.used = 0
-    }
-    while c.used < 56 {
-        c.buf[c.used] = 0
-        c.used = c.used + 1
-    }
-    local i: usize = 0
-    while i < 8 {
-        c.buf[63 - i] = ((bits >> ((i as u64) * 8)) & 0xff) as u8
-        i = i + 1
-    }
-    block(&c.h[0], &c.buf[0])
-    i = 0
-    while i < 8 {
-        out[i * 4] = (c.h[i] >> 24) as u8
-        out[i * 4 + 1] = ((c.h[i] >> 16) & 0xff) as u8
-        out[i * 4 + 2] = ((c.h[i] >> 8) & 0xff) as u8
-        out[i * 4 + 3] = (c.h[i] & 0xff) as u8
-        i = i + 1
+    local h = s.h
+    // The rest of the message, the bit 1, zeros, and the length in bits: one block, or two.
+    local tail: [u8; 128] = [0; 128]
+    copyBytes(&tail[0], &s.buf[0], s.used)
+    tail[s.used] = 0x80
+    local blocks: usize = s.used < LENGTH_AT ? 1 : 2
+    local bits: u64 = s.total << 3
+    for i in 0..8 as usize { tail[blocks * BLOCK - 1 - i] = (bits >> (i as u64 * 8)) as u8 }
+    fold(&h[0], &tail[0], blocks)
+    for i in 0..8 as usize {
+        local word = h[i]
+        out[i * 4] = (word >> 24) as u8
+        out[i * 4 + 1] = (word >> 16) as u8
+        out[i * 4 + 2] = (word >> 8) as u8
+        out[i * 4 + 3] = word as u8
     }
 }
 
@@ -145,26 +261,66 @@ export fn sha256(data: *u8, n: usize, out: *u8) {
     sha256Final(&s, out)
 }
 
-/// SHA-224 of `data[0..n]` into the 28 bytes at `out` (FIPS 180-4 section 6.3): the SHA-256 compression with the
-/// initial value of section 5.3.2 and the digest cut to its first 224 bits.
-/// Test vector: SHA-224("abc") = 23097d22 3405d822 8642a477 bda255b3 2aadbce4 bda0b3f7 e36c9da7.
+/// The start of SHA-224 (FIPS 180-4 section 5.3.2). The digest is the first 28 bytes that `sha256Final` writes.
+export fn sha224Init(s: *Sha256) {
+    s.h = [0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4]
+    s.used = 0
+    s.total = 0
+}
+
+/// SHA-224 of `data[0..n]` into the 28 bytes at `out` (FIPS 180-4 section 6.3): the SHA-256 compression with another
+/// start and the digest cut to its first 224 bits.
 export fn sha224(data: *u8, n: usize, out: *u8) {
     local s: Sha256 = Sha256 { }
-    sha256Init(&s)
-    s.h[0] = 0xc1059ed8
-    s.h[1] = 0x367cd507
-    s.h[2] = 0x3070dd17
-    s.h[3] = 0xf70e5939
-    s.h[4] = 0xffc00b31
-    s.h[5] = 0x68581511
-    s.h[6] = 0x64f98fa7
-    s.h[7] = 0xbefa4fa4
+    sha224Init(&s)
     sha256Update(&s, data, n)
     local full: [u8; 32] = [0; 32]
     sha256Final(&s, &full[0])
-    local i: usize = 0
-    while i < 28 {
-        out[i] = full[i]
-        i = i + 1
+    copyBytes(out, &full[0], 28)
+}
+
+#if test
+from "std/testing/assert" import assert
+
+/// The two compressions agree, on one block and on several, whatever the bytes are.
+@test fn hardwareIsPortable() {
+#if arch == "aarch64" || arch == "x86_64"
+    if !hasSha256() { return }
+    local data: [u8; 320] = [0; 320]
+    local x: u32 = 1
+    for i in 0..320 as usize {
+        x = x * 1103515245 + 12345
+        data[i] = (x >> 16) as u8
+    }
+    for n in 1..6 as usize {
+        local a: Sha256 = Sha256 { }
+        sha256Init(&a)
+        local b = a
+        foldPortable(&a.h[0], &data[0], n)
+        foldHardware(&b.h[0], &data[0], n)
+        for i in 0..8 as usize { assert!(a.h[i] == b.h[i]) }
+    }
+#endif
+}
+
+/// Every cut of a message into two updates gives the digest of the whole, for each length around the block borders.
+@test fn updatesInPieces() {
+    local data: [u8; 201] = [0; 201]
+    for i in 0..200 as usize { data[i] = (i * 7) as u8 }
+    local lengths: [usize; 9] = [0, 1, 55, 56, 63, 64, 65, 128, 200]
+    for n in lengths {
+        local want: [u8; 32] = [0; 32]
+        sha256(&data[0], *n, &want[0])
+        for cut in 0..=*n {
+            local s: Sha256 = Sha256 { }
+            sha256Init(&s)
+            sha256Update(&s, &data[0], cut)
+            sha256Update(&s, &data[cut], *n - cut)
+            local got: [u8; 32] = [0; 32]
+            sha256Final(&s, &got[0])
+            for i in 0..32 as usize { assert!(got[i] == want[i]) }
+        }
     }
 }
+
+#endif

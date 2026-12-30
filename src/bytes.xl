@@ -1,0 +1,7 @@
+// bytes: copying between byte buffers.
+from "std/mem/memory" import memcpy
+
+/// Copies `n` bytes; the two must not overlap. With `n` of 0 no pointer is read, so `src` may be nil.
+export fn copyBytes(dst: *u8, src: *u8, n: usize) {
+    if n > 0 { memcpy(dst as *void, src as *void, n) }
+}

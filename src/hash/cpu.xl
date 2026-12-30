@@ -1,0 +1,36 @@
+// hash/cpu: whether the processor has the SHA-2 instructions. The answer is asked from the system once and kept, because
+// `cpuFeatures` runs CPUID or a system call on every call.
+from "std/cpu/features" import cpuFeatures, CpuFeatures
+
+const KNOWN: u32 = 1
+const SHA256: u32 = 2
+const SHA512: u32 = 4
+
+/// Zero until the first question. Two threads that ask at once store the same value.
+global found: u32 = 0
+
+fn detect() -> u32 {
+    local f: CpuFeatures = cpuFeatures()
+    local bits = KNOWN
+#if arch == "x86_64"
+    // The compression also uses `pshufb`, `palignr` and `pblendw`.
+    if f.sha && f.ssse3 && f.sse41 { bits |= SHA256 }
+#elif arch == "aarch64"
+    if f.sha2 { bits |= SHA256 }
+    if f.sha512 { bits |= SHA512 }
+#endif
+    __builtin_atomicStore(&found, bits, MemoryOrder.relaxed)
+    return bits
+}
+
+fn has(bit: u32) -> bool {
+    local bits: u32 = __builtin_atomicLoad(&found, MemoryOrder.relaxed)
+    if bits == 0 { bits = detect() }
+    return (bits & bit) != 0
+}
+
+/// The SHA-256 instructions of arm64 or the SHA extensions of x86-64.
+export fn hasSha256() -> bool { return has(SHA256) }
+
+/// The SHA-512 instructions of arm64.
+export fn hasSha512() -> bool { return has(SHA512) }

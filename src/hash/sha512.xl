@@ -1,5 +1,12 @@
-// hash/sha512: SHA-512 and SHA-384 (FIPS 180-4), one-shot, and a streaming `Sha512` state for both (init /
-// update / final; a struct copy snapshots a running hash). Pure xl, no allocation.
+// hash/sha512: SHA-512, SHA-384, SHA-512/224 and SHA-512/256 (FIPS 180-4), one-shot, and a streaming `Sha512` state for all
+// of them (init / update / final; a struct copy snapshots a running hash). The compression uses the SHA-512 instructions of
+// arm64 when the processor has them. Nothing allocates.
+from "cpu" import hasSha512
+from "../bytes" import copyBytes
+
+const BLOCK: usize = 128
+/// Where the length field of the last block starts.
+const LENGTH_AT: usize = 112
 
 global K: [u64; 80] = [
     0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
@@ -24,103 +31,201 @@ global K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
 ]
 
-fn rotr(x: u64, n: u64) -> u64 {
-    return (x >> n) | (x << (64 - n))
+/// The big-endian word at `p`.
+fn load(p: *u8) -> u64 {
+    local v: u64 = 0
+    for i in 0..8 as usize { v = (v << 8) | (p[i] as u64) }
+    return v
 }
 
-fn block(h: *u64, p: *u8) {
+/// Folds `n` blocks at `p` into `h`, on any processor.
+fn foldPortable(h: *u64, p: *u8, n: usize) {
     local w: [u64; 80] = [0; 80]
-    local i: usize = 0
-    while i < 16 {
-        local v: u64 = 0
-        local j: usize = 0
-        while j < 8 {
-            v = (v << 8) | (p[i * 8 + j] as u64)
-            j = j + 1
+    for b in 0..n {
+        local at: *u8 = &p[b * BLOCK]
+        for i in 0..16 as usize { w[i] = load(&at[i * 8]) }
+        for i in 16..80 as usize {
+            local x = w[i - 15]
+            local y = w[i - 2]
+            local s0: u64 = __builtin_rotateRight(x, 1) ^ __builtin_rotateRight(x, 8) ^ (x >> 7)
+            local s1: u64 = __builtin_rotateRight(y, 19) ^ __builtin_rotateRight(y, 61) ^ (y >> 6)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
         }
-        w[i] = v
-        i = i + 1
-    }
-    while i < 80 {
-        local s0: u64 = rotr(w[i - 15], 1) ^ rotr(w[i - 15], 8) ^ (w[i - 15] >> 7)
-        local s1: u64 = rotr(w[i - 2], 19) ^ rotr(w[i - 2], 61) ^ (w[i - 2] >> 6)
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1
-        i = i + 1
-    }
-    local a: u64 = h[0]
-    local b: u64 = h[1]
-    local c: u64 = h[2]
-    local d: u64 = h[3]
-    local e: u64 = h[4]
-    local f: u64 = h[5]
-    local g: u64 = h[6]
-    local hh: u64 = h[7]
-    i = 0
-    while i < 80 {
-        local S1: u64 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
-        local ch: u64 = (e & f) ^ (~e & g)
-        local t1: u64 = hh + S1 + ch + K[i] + w[i]
-        local S0: u64 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
-        local maj: u64 = (a & b) ^ (a & c) ^ (b & c)
-        local t2: u64 = S0 + maj
-        hh = g
-        g = f
-        f = e
-        e = d + t1
-        d = c
-        c = b
-        b = a
-        a = t1 + t2
-        i = i + 1
-    }
-    h[0] = h[0] + a
-    h[1] = h[1] + b
-    h[2] = h[2] + c
-    h[3] = h[3] + d
-    h[4] = h[4] + e
-    h[5] = h[5] + f
-    h[6] = h[6] + g
-    h[7] = h[7] + hh
-}
-
-fn run(h: *u64, data: *u8, n: usize, out: *u8, outLen: usize) {
-    local done: usize = 0
-    while n - done >= 128 {
-        block(h, &data[done])
-        done = done + 128
-    }
-    local tail: [u8; 256] = [0; 256]
-    local rest: usize = n - done
-    local i: usize = 0
-    while i < 256 {
-        tail[i] = 0
-        i = i + 1
-    }
-    i = 0
-    while i < rest {
-        tail[i] = data[done + i]
-        i = i + 1
-    }
-    tail[rest] = 0x80
-    local total: usize = 128
-    if rest >= 112 { total = 256 }
-    local bits: u64 = (n as u64) << 3
-    i = 0
-    while i < 8 {
-        tail[total - 1 - i] = ((bits >> ((i as u64) * 8)) & 0xff) as u8
-        i = i + 1
-    }
-    block(h, &tail[0])
-    if total == 256 { block(h, &tail[128]) }
-    i = 0
-    while i < outLen {
-        out[i] = ((h[i / 8] >> ((7 - (i % 8) as u64) * 8)) & 0xff) as u8
-        i = i + 1
+        local (a, b0, c, d) = (h[0], h[1], h[2], h[3])
+        local (e, f, g, last) = (h[4], h[5], h[6], h[7])
+        for i in 0..80 as usize {
+            local s1: u64 = __builtin_rotateRight(e, 14) ^ __builtin_rotateRight(e, 18) ^ __builtin_rotateRight(e, 41)
+            local t1: u64 = last + s1 + (g ^ (e & (f ^ g))) + K[i] + w[i]
+            local s0: u64 = __builtin_rotateRight(a, 28) ^ __builtin_rotateRight(a, 34) ^ __builtin_rotateRight(a, 39)
+            local t2: u64 = s0 + ((a & b0) | (c & (a | b0)))
+            last = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b0
+            b0 = a
+            a = t1 + t2
+        }
+        h[0] += a
+        h[1] += b0
+        h[2] += c
+        h[3] += d
+        h[4] += e
+        h[5] += f
+        h[6] += g
+        h[7] += last
     }
 }
 
-/// Streaming SHA-512 / SHA-384 state: the two differ only in the initial value (FIPS 180-4 sections 5.3.5 and 5.3.4)
-/// and in the digest length (`outLen`, 64 or 48 bytes). A plain struct copy snapshots a running hash.
+#if arch == "aarch64"
+
+/// Folds `n >= 1` blocks at `p` into `h` with `sha512h` and `sha512su`: five turns of eight double rounds. The state pairs
+/// ab, cd, ef, gh start in v0 to v3 and v4 is free; each double round makes the new ab in the register of gh and the new ef
+/// in the free one, and the moves at the end of a turn put them back. v16 to v23 hold the last sixteen words of the message.
+/// https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/SHA512H--SHA512-hash-update-part-1-
+fn foldHardware(h: *u64, p: *u8, n: usize) {
+    local k: *u64 = &K[0]
+    __builtin_asm("""
+        ld1 {v0.2d-v3.2d}, [x0]
+        2:
+        ld1 {v16.16b-v19.16b}, [x1], #64
+        ld1 {v20.16b-v23.16b}, [x1], #64
+        rev64 v16.16b, v16.16b
+        rev64 v17.16b, v17.16b
+        rev64 v18.16b, v18.16b
+        rev64 v19.16b, v19.16b
+        rev64 v20.16b, v20.16b
+        rev64 v21.16b, v21.16b
+        rev64 v22.16b, v22.16b
+        rev64 v23.16b, v23.16b
+        mov x4, x2
+        mov w5, #5
+        1:
+        ld1 {v24.2d-v27.2d}, [x4], #64
+        ld1 {v28.2d-v31.2d}, [x4], #64
+        add v5.2d, v24.2d, v16.2d
+        ext v6.16b, v2.16b, v3.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v1.16b, v2.16b, #8
+        add v3.2d, v3.2d, v5.2d
+        ext v5.16b, v20.16b, v21.16b, #8
+        sha512su0 v16.2d, v17.2d
+        sha512h q3, q6, v7.2d
+        sha512su1 v16.2d, v23.2d, v5.2d
+        add v4.2d, v1.2d, v3.2d
+        sha512h2 q3, q1, v0.2d
+        add v5.2d, v25.2d, v17.2d
+        ext v6.16b, v4.16b, v2.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v0.16b, v4.16b, #8
+        add v2.2d, v2.2d, v5.2d
+        ext v5.16b, v21.16b, v22.16b, #8
+        sha512su0 v17.2d, v18.2d
+        sha512h q2, q6, v7.2d
+        sha512su1 v17.2d, v16.2d, v5.2d
+        add v1.2d, v0.2d, v2.2d
+        sha512h2 q2, q0, v3.2d
+        add v5.2d, v26.2d, v18.2d
+        ext v6.16b, v1.16b, v4.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v3.16b, v1.16b, #8
+        add v4.2d, v4.2d, v5.2d
+        ext v5.16b, v22.16b, v23.16b, #8
+        sha512su0 v18.2d, v19.2d
+        sha512h q4, q6, v7.2d
+        sha512su1 v18.2d, v17.2d, v5.2d
+        add v0.2d, v3.2d, v4.2d
+        sha512h2 q4, q3, v2.2d
+        add v5.2d, v27.2d, v19.2d
+        ext v6.16b, v0.16b, v1.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v2.16b, v0.16b, #8
+        add v1.2d, v1.2d, v5.2d
+        ext v5.16b, v23.16b, v16.16b, #8
+        sha512su0 v19.2d, v20.2d
+        sha512h q1, q6, v7.2d
+        sha512su1 v19.2d, v18.2d, v5.2d
+        add v3.2d, v2.2d, v1.2d
+        sha512h2 q1, q2, v4.2d
+        add v5.2d, v28.2d, v20.2d
+        ext v6.16b, v3.16b, v0.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v4.16b, v3.16b, #8
+        add v0.2d, v0.2d, v5.2d
+        ext v5.16b, v16.16b, v17.16b, #8
+        sha512su0 v20.2d, v21.2d
+        sha512h q0, q6, v7.2d
+        sha512su1 v20.2d, v19.2d, v5.2d
+        add v2.2d, v4.2d, v0.2d
+        sha512h2 q0, q4, v1.2d
+        add v5.2d, v29.2d, v21.2d
+        ext v6.16b, v2.16b, v3.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v1.16b, v2.16b, #8
+        add v3.2d, v3.2d, v5.2d
+        ext v5.16b, v17.16b, v18.16b, #8
+        sha512su0 v21.2d, v22.2d
+        sha512h q3, q6, v7.2d
+        sha512su1 v21.2d, v20.2d, v5.2d
+        add v4.2d, v1.2d, v3.2d
+        sha512h2 q3, q1, v0.2d
+        add v5.2d, v30.2d, v22.2d
+        ext v6.16b, v4.16b, v2.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v0.16b, v4.16b, #8
+        add v2.2d, v2.2d, v5.2d
+        ext v5.16b, v18.16b, v19.16b, #8
+        sha512su0 v22.2d, v23.2d
+        sha512h q2, q6, v7.2d
+        sha512su1 v22.2d, v21.2d, v5.2d
+        add v1.2d, v0.2d, v2.2d
+        sha512h2 q2, q0, v3.2d
+        add v5.2d, v31.2d, v23.2d
+        ext v6.16b, v1.16b, v4.16b, #8
+        ext v5.16b, v5.16b, v5.16b, #8
+        ext v7.16b, v3.16b, v1.16b, #8
+        add v4.2d, v4.2d, v5.2d
+        ext v5.16b, v19.16b, v20.16b, #8
+        sha512su0 v23.2d, v16.2d
+        sha512h q4, q6, v7.2d
+        sha512su1 v23.2d, v22.2d, v5.2d
+        add v0.2d, v3.2d, v4.2d
+        sha512h2 q4, q3, v2.2d
+        mov v5.16b, v0.16b
+        mov v0.16b, v4.16b
+        mov v3.16b, v1.16b
+        mov v1.16b, v2.16b
+        mov v2.16b, v5.16b
+        subs w5, w5, #1
+        b.ne 1b
+        ld1 {v24.2d-v27.2d}, [x0]
+        add v0.2d, v0.2d, v24.2d
+        add v1.2d, v1.2d, v25.2d
+        add v2.2d, v2.2d, v26.2d
+        add v3.2d, v3.2d, v27.2d
+        st1 {v0.2d-v3.2d}, [x0]
+        subs x3, x3, #1
+        b.ne 2b
+        """, in("x0") h, inout("x1") p, in("x2") k, inout("x3") n, clobber("x4"), clobber("x5"), clobber("memory"))
+}
+
+#endif
+
+/// Folds `n` blocks of 128 bytes at `p` into `h`.
+fn fold(h: *u64, p: *u8, n: usize) {
+    if n == 0 { return }
+#if arch == "aarch64"
+    if hasSha512() {
+        foldHardware(h, p, n)
+        return
+    }
+#endif
+    foldPortable(h, p, n)
+}
+
+/// Streaming state of the SHA-512 family: its members differ only in the start (FIPS 180-4 sections 5.3.4 to 5.3.6) and in
+/// the length of the digest, `outLen` bytes. A plain struct copy snapshots a running hash.
 export struct Sha512 {
     h: [u64; 8]
     buf: [u8; 128]
@@ -129,107 +234,145 @@ export struct Sha512 {
     outLen: usize
 }
 
-export fn sha512Init(s: *Sha512) {
-    s.h = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-           0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]
+fn start(s: *Sha512, h: [u64; 8], outLen: usize) {
+    s.h = h
     s.used = 0
     s.total = 0
-    s.outLen = 64
+    s.outLen = outLen
+}
+
+export fn sha512Init(s: *Sha512) {
+    start(s, [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+              0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179], 64)
 }
 
 export fn sha384Init(s: *Sha512) {
-    s.h = [0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
-           0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4]
-    s.used = 0
-    s.total = 0
-    s.outLen = 48
+    start(s, [0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+              0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4], 48)
+}
+
+export fn sha512t224Init(s: *Sha512) {
+    start(s, [0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf,
+              0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1], 28)
+}
+
+export fn sha512t256Init(s: *Sha512) {
+    start(s, [0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd,
+              0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2], 32)
 }
 
 export fn sha512Update(s: *Sha512, data: *u8, n: usize) {
+    if n == 0 { return }
     s.total += n as u64
-    for i in 0..n {
-        s.buf[s.used] = data[i]
-        s.used++
-        if s.used == 128 {
-            block(&s.h[0], &s.buf[0])
-            s.used = 0
-        }
+    local at: usize = 0
+    if s.used > 0 {
+        at = BLOCK - s.used
+        if at > n { at = n }
+        copyBytes(&s.buf[s.used], data, at)
+        s.used += at
+        if s.used < BLOCK { return }
+        fold(&s.h[0], &s.buf[0], 1)
+        s.used = 0
     }
+    local whole = (n - at) / BLOCK
+    fold(&s.h[0], &data[at], whole)
+    at += whole * BLOCK
+    s.used = n - at
+    copyBytes(&s.buf[0], &data[at], s.used)
 }
 
 /// Finishes a copy of the state into `out` (`s.outLen` bytes): `s` itself keeps absorbing afterwards. The length field
-/// is 128 bits (FIPS 180-4 section 5.1.2); its high 64 bits are zero for any input this state can count.
+/// is 128 bits (FIPS 180-4 section 5.1.2); its high 64 bits hold what the shift to bits moves out.
 export fn sha512Final(s: *Sha512, out: *u8) {
-    local c: Sha512 = *s
-    local bits: u64 = c.total << 3
-    c.buf[c.used] = 0x80
-    c.used++
-    if c.used > 112 {
-        for i in c.used..128 { c.buf[i] = 0 }
-        block(&c.h[0], &c.buf[0])
-        c.used = 0
-    }
-    for i in c.used..120 { c.buf[i] = 0 }
-    for i in 0..8 { c.buf[127 - i] = ((bits >> ((i as u64) * 8)) & 0xff) as u8 }
-    block(&c.h[0], &c.buf[0])
-    for i in 0..c.outLen { out[i] = ((c.h[i / 8] >> ((7 - (i % 8) as u64) * 8)) & 0xff) as u8 }
+    local h = s.h
+    // The rest of the message, the bit 1, zeros, and the length in bits: one block, or two.
+    local tail: [u8; 256] = [0; 256]
+    copyBytes(&tail[0], &s.buf[0], s.used)
+    tail[s.used] = 0x80
+    local blocks: usize = s.used < LENGTH_AT ? 1 : 2
+    local bits: u64 = s.total << 3
+    for i in 0..8 as usize { tail[blocks * BLOCK - 1 - i] = (bits >> (i as u64 * 8)) as u8 }
+    tail[blocks * BLOCK - 9] = (s.total >> 61) as u8
+    fold(&h[0], &tail[0], blocks)
+    for i in 0..s.outLen { out[i] = (h[i / 8] >> ((7 - (i % 8) as u64) * 8)) as u8 }
 }
 
 /// SHA-512 of `data[0..n]` into the 64 bytes at `out`.
 export fn sha512(data: *u8, n: usize, out: *u8) {
-    local h: [u64; 8] = [0; 8]
-    h[0] = 0x6a09e667f3bcc908
-    h[1] = 0xbb67ae8584caa73b
-    h[2] = 0x3c6ef372fe94f82b
-    h[3] = 0xa54ff53a5f1d36f1
-    h[4] = 0x510e527fade682d1
-    h[5] = 0x9b05688c2b3e6c1f
-    h[6] = 0x1f83d9abfb41bd6b
-    h[7] = 0x5be0cd19137e2179
-    run(&h[0], data, n, out, 64)
+    local s: Sha512 = Sha512 { }
+    sha512Init(&s)
+    sha512Update(&s, data, n)
+    sha512Final(&s, out)
 }
 
 /// SHA-384 of `data[0..n]` into the 48 bytes at `out`.
 export fn sha384(data: *u8, n: usize, out: *u8) {
-    local h: [u64; 8] = [0; 8]
-    h[0] = 0xcbbb9d5dc1059ed8
-    h[1] = 0x629a292a367cd507
-    h[2] = 0x9159015a3070dd17
-    h[3] = 0x152fecd8f70e5939
-    h[4] = 0x67332667ffc00b31
-    h[5] = 0x8eb44a8768581511
-    h[6] = 0xdb0c2e0d64f98fa7
-    h[7] = 0x47b5481dbefa4fa4
-    run(&h[0], data, n, out, 48)
+    local s: Sha512 = Sha512 { }
+    sha384Init(&s)
+    sha512Update(&s, data, n)
+    sha512Final(&s, out)
 }
 
-/// SHA-512/224 of `data[0..n]` into the 28 bytes at `out` (FIPS 180-4 section 5.3.6: the SHA-512 compression with
-/// its own initial value, output truncated to 224 bits). Initial value: FIPS 180-4 section 5.3.6.1.
+/// SHA-512/224 of `data[0..n]` into the 28 bytes at `out`.
 /// Test vector: SHA-512/224("abc") = 4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa.
 export fn sha512t224(data: *u8, n: usize, out: *u8) {
-    local h: [u64; 8] = [0; 8]
-    h[0] = 0x8c3d37c819544da2
-    h[1] = 0x73e1996689dcd4d6
-    h[2] = 0x1dfab7ae32ff9c82
-    h[3] = 0x679dd514582f9fcf
-    h[4] = 0x0f6d2b697bd44da8
-    h[5] = 0x77e36f7304c48942
-    h[6] = 0x3f9d85a86a1d36c8
-    h[7] = 0x1112e6ad91d692a1
-    run(&h[0], data, n, out, 28)
+    local s: Sha512 = Sha512 { }
+    sha512t224Init(&s)
+    sha512Update(&s, data, n)
+    sha512Final(&s, out)
 }
 
-/// SHA-512/256 of `data[0..n]` into the 32 bytes at `out` (FIPS 180-4 section 5.3.6). Initial value: section 5.3.6.2.
+/// SHA-512/256 of `data[0..n]` into the 32 bytes at `out`.
 /// Test vector: SHA-512/256("abc") = 53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23.
 export fn sha512t256(data: *u8, n: usize, out: *u8) {
-    local h: [u64; 8] = [0; 8]
-    h[0] = 0x22312194fc2bf72c
-    h[1] = 0x9f555fa3c84c64c2
-    h[2] = 0x2393b86b6f53b151
-    h[3] = 0x963877195940eabd
-    h[4] = 0x96283ee2a88effe3
-    h[5] = 0xbe5e1e2553863992
-    h[6] = 0x2b0199fc2c85b8aa
-    h[7] = 0x0eb72ddc81c52ca2
-    run(&h[0], data, n, out, 32)
+    local s: Sha512 = Sha512 { }
+    sha512t256Init(&s)
+    sha512Update(&s, data, n)
+    sha512Final(&s, out)
 }
+
+#if test
+from "std/testing/assert" import assert
+
+/// The two compressions agree, on one block and on several, whatever the bytes are.
+@test fn hardwareIsPortable() {
+#if arch == "aarch64"
+    if !hasSha512() { return }
+    local data: [u8; 640] = [0; 640]
+    local x: u32 = 1
+    for i in 0..640 as usize {
+        x = x * 1103515245 + 12345
+        data[i] = (x >> 16) as u8
+    }
+    for n in 1..6 as usize {
+        local a: Sha512 = Sha512 { }
+        sha512Init(&a)
+        local b = a
+        foldPortable(&a.h[0], &data[0], n)
+        foldHardware(&b.h[0], &data[0], n)
+        for i in 0..8 as usize { assert!(a.h[i] == b.h[i]) }
+    }
+#endif
+}
+
+/// Every cut of a message into two updates gives the digest of the whole, for each length around the block borders.
+@test fn updatesInPieces() {
+    local data: [u8; 301] = [0; 301]
+    for i in 0..300 as usize { data[i] = (i * 7) as u8 }
+    local lengths: [usize; 9] = [0, 1, 111, 112, 127, 128, 129, 256, 300]
+    for n in lengths {
+        local want: [u8; 64] = [0; 64]
+        sha512(&data[0], *n, &want[0])
+        for cut in 0..=*n {
+            local s: Sha512 = Sha512 { }
+            sha512Init(&s)
+            sha512Update(&s, &data[0], cut)
+            sha512Update(&s, &data[cut], *n - cut)
+            local got: [u8; 64] = [0; 64]
+            sha512Final(&s, &got[0])
+            for i in 0..64 as usize { assert!(got[i] == want[i]) }
+        }
+    }
+}
+
+#endif

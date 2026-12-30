@@ -1,59 +1,213 @@
-// hash/mac: generic HMAC (RFC 2104, https://www.rfc-editor.org/rfc/rfc2104) over any digest id of digest.xl.
+// hash/mac: HMAC (RFC 2104, https://www.rfc-editor.org/rfc/rfc2104) over any digest id of digest.xl.
 //   HMAC(K, m) = H((K' XOR opad) || H((K' XOR ipad) || m)), ipad = 0x36 repeated, opad = 0x5c repeated,
 //   K' = K padded with zeros to the block size, or H(K) when K is longer than the block size (section 2).
-// The message is not limited: the inner input is built in a buffer from the registered allocator (std/mem), so
-// `hmac` may allocate. Streaming HMAC over a long message is a separate item (plan Q2).
+// Over SHA-2 a key is prepared once as `HmacKey`: the hash states after the two padded keys (section 4). A tag then costs
+// only the message and one more block, and nothing allocates. Over the other digests `hmac` builds the inner input in a
+// buffer from the registered allocator.
 from "digest" import digest, digestLen, digestBlockLen
+from "digest" import DIGEST_SHA224, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512, DIGEST_SHA512_224, DIGEST_SHA512_256
+from "digest" import DIGEST_SHA3_224, DIGEST_SHA3_512
+from "sha256" import Sha256, sha224Init, sha256Init, sha256Update, sha256Final
+from "sha512" import Sha512, sha384Init, sha512Init, sha512t224Init, sha512t256Init, sha512Update, sha512Final
+from "../ct" import constantTimeEq, secureZero
 from "std/mem/mem" import currentAllocator
+from "../bytes" import copyBytes
 
-/// The largest digest block (SHA-384 and SHA-512 family) in bytes.
-define HMAC_MAX_BLOCK = 128
+/// The largest digest block in bytes: the rate of SHA3-224.
+const MAX_BLOCK: usize = 144
+const MAX_DIGEST: usize = 64
 
-fn copyBytes(dst: *u8, src: *u8, n: usize) {
-    local i: usize = 0
-    while i < n {
-        dst[i] = src[i]
-        i = i + 1
+/// A key for HMAC over a digest of the SHA-2 family. It holds what signs in place of the key itself, so it is as secret as
+/// the key. It may be copied and used from several threads.
+export struct HmacKey {
+    alg: i32
+    /// The hash states after K' XOR ipad and after K' XOR opad. SHA-224 and SHA-256 use the low half of each word.
+    inner: [u64; 8]
+    outer: [u64; 8]
+}
+
+fn isSmall(alg: i32) -> bool {
+    return alg == DIGEST_SHA224 || alg == DIGEST_SHA256
+}
+
+fn isLarge(alg: i32) -> bool {
+    return alg == DIGEST_SHA384 || alg == DIGEST_SHA512 || alg == DIGEST_SHA512_224 || alg == DIGEST_SHA512_256
+}
+
+fn startLarge(alg: i32, s: *Sha512) {
+    if alg == DIGEST_SHA384 {
+        sha384Init(s)
+    } else if alg == DIGEST_SHA512 {
+        sha512Init(s)
+    } else if alg == DIGEST_SHA512_224 {
+        sha512t224Init(s)
+    } else {
+        sha512t256Init(s)
     }
 }
 
-/// `out[0..digestLen(alg))` = HMAC-alg(key[0..klen), msg[0..mlen)). False when `alg` is unknown.
-/// Keys of any length are accepted (RFC 2104 section 3 allows any length; longer keys are hashed first).
-export fn hmac(alg: i32, key: *u8, klen: usize, msg: *u8, mlen: usize, out: *u8) -> bool {
-    local bs: usize = digestBlockLen(alg)
-    if bs == 0 { return false }
-    local ol: usize = digestLen(alg)
-    local k: [u8; 128] = [0; 128]
-    local i: usize = 0
-    while i < HMAC_MAX_BLOCK {
-        k[i] = 0
-        i = i + 1
+/// The state of digest `alg` after the one block at `pad`.
+fn stateAfter(alg: i32, pad: *u8, out: *u64) {
+    if isSmall(alg) {
+        local s: Sha256 = Sha256 { }
+        if alg == DIGEST_SHA224 { sha224Init(&s) } else { sha256Init(&s) }
+        sha256Update(&s, pad, 64)
+        for i in 0..8 as usize { out[i] = s.h[i] as u64 }
+        return
     }
-    if klen > bs {
-        digest(alg, key, klen, &k[0])
-    } else {
-        copyBytes(&k[0], key, klen)
+    local s: Sha512 = Sha512 { }
+    startLarge(alg, &s)
+    sha512Update(&s, pad, 128)
+    for i in 0..8 as usize { out[i] = s.h[i] }
+}
+
+/// Fills `block[0..blockLen]` with K' XOR `pad`.
+fn padKey(alg: i32, key: *u8, klen: usize, pad: u8, block: *u8, blockLen: usize) {
+    for i in 0..blockLen { block[i] = 0 }
+    if klen > blockLen {
+        digest(alg, key, klen, block)
+    } else if klen > 0 {
+        copyBytes(block, key, klen)
     }
-    local inner: *u8 = currentAllocator.alloc(bs + mlen, 1) as *u8
-    if inner == nil {
-        panic("hmac: out of memory")
-    }
-    i = 0
-    while i < bs {
-        inner[i] = k[i] ^ 0x36
-        i = i + 1
-    }
-    copyBytes(&inner[bs], msg, mlen)
-    local ih: [u8; 64] = [0; 64]
-    digest(alg, inner, bs + mlen, &ih[0])
-    currentAllocator.free(inner as *void)
-    local outer: [u8; 192] = [0; 192]
-    i = 0
-    while i < bs {
-        outer[i] = k[i] ^ 0x5c
-        i = i + 1
-    }
-    copyBytes(&outer[bs], &ih[0], ol)
-    digest(alg, &outer[0], bs + ol, out)
+    for i in 0..blockLen { block[i] ^= pad }
+}
+
+/// Prepares `key[0..klen]` for HMAC over `alg`. False when `alg` is not of the SHA-2 family. Keys of any length are
+/// accepted (RFC 2104 section 3; longer keys are hashed first).
+export fn hmacKeyInit(k: *HmacKey, alg: i32, key: *u8, klen: usize) -> bool {
+    if !isSmall(alg) && !isLarge(alg) { return false }
+    k.alg = alg
+    local block: [u8; 128] = [0; 128]
+    local blockLen = digestBlockLen(alg)
+    padKey(alg, key, klen, 0x36, &block[0], blockLen)
+    stateAfter(alg, &block[0], &k.inner[0])
+    for i in 0..blockLen { block[i] ^= 0x36 ^ 0x5c }
+    stateAfter(alg, &block[0], &k.outer[0])
+    secureZero(&block[0], blockLen)
     return true
 }
+
+/// `out[0..digestLen(k.alg)]` = the HMAC of `msg[0..n]` under a key that `hmacKeyInit` prepared.
+export fn hmacWith(k: *HmacKey, msg: *u8, n: usize, out: *u8) {
+    local tag: [u8; 64] = [0; 64]
+    local len = digestLen(k.alg)
+    if isSmall(k.alg) {
+        local s: Sha256 = Sha256 { }
+        for i in 0..8 as usize { s.h[i] = k.inner[i] as u32 }
+        s.used = 0
+        s.total = 64
+        sha256Update(&s, msg, n)
+        sha256Final(&s, &tag[0])
+        for i in 0..8 as usize { s.h[i] = k.outer[i] as u32 }
+        s.used = 0
+        s.total = 64
+        sha256Update(&s, &tag[0], len)
+        sha256Final(&s, &tag[0])
+        copyBytes(out, &tag[0], len)
+        return
+    }
+    local s: Sha512 = Sha512 { }
+    s.h = k.inner
+    s.used = 0
+    s.total = 128
+    s.outLen = len
+    sha512Update(&s, msg, n)
+    sha512Final(&s, &tag[0])
+    s.h = k.outer
+    s.used = 0
+    s.total = 128
+    sha512Update(&s, &tag[0], len)
+    sha512Final(&s, out)
+}
+
+/// Whether `tag[0..tagLen]` is the whole HMAC of `msg[0..n]` under `k`. The time does not depend on where they differ.
+export fn hmacVerify(k: *HmacKey, msg: *u8, n: usize, tag: *u8, tagLen: usize) -> bool {
+    if tagLen != digestLen(k.alg) { return false }
+    local want: [u8; 64] = [0; 64]
+    hmacWith(k, msg, n, &want[0])
+    return constantTimeEq(&want[0], tag, tagLen)
+}
+
+/// `out[0..digestLen(alg)]` = HMAC-alg(key[0..klen], msg[0..mlen]). False when `alg` is unknown or has no block length.
+export fn hmac(alg: i32, key: *u8, klen: usize, msg: *u8, mlen: usize, out: *u8) -> bool {
+    local k: HmacKey = HmacKey { }
+    if hmacKeyInit(&k, alg, key, klen) {
+        hmacWith(&k, msg, mlen, out)
+        return true
+    }
+    local blockLen = digestBlockLen(alg)
+    if blockLen == 0 { return false }
+    local len = digestLen(alg)
+    local inner: *u8 = currentAllocator.alloc(blockLen + mlen, 1) as *u8
+    if inner == nil { panic("hmac: out of memory") }
+    padKey(alg, key, klen, 0x36, inner, blockLen)
+    copyBytes(&inner[blockLen], msg, mlen)
+    local outer: [u8; MAX_BLOCK + MAX_DIGEST] = [0; MAX_BLOCK + MAX_DIGEST]
+    padKey(alg, key, klen, 0x5c, &outer[0], blockLen)
+    digest(alg, inner, blockLen + mlen, &outer[blockLen])
+    secureZero(inner, blockLen)
+    currentAllocator.free(inner as *void)
+    digest(alg, &outer[0], blockLen + len, out)
+    secureZero(&outer[0], blockLen)
+    return true
+}
+
+#if test
+from "std/testing/assert" import assert
+from "std/encoding/hex" import hexEncode
+from "std/str/string" import String
+
+fn hexOf(bytes: *u8, n: usize) -> String {
+    local text: [u8; 129] = [0; 129]
+    hexEncode(bytes, n, &text[0])
+    local out = String()
+    for i in 0..2 * n { out.push(text[i]) }
+    return out
+}
+
+/// The HMAC of the message of RFC 4231 case 2 as hex.
+fn tagOf(alg: i32, key: *u8, klen: usize) -> String {
+    local out: [u8; 64] = [0; 64]
+    assert!(hmac(alg, key, klen, "what do ya want for nothing?", 28, &out[0]))
+    return hexOf(&out[0], digestLen(alg))
+}
+
+/// RFC 4231 case 2, and the same message under the key 0, 1, 2 ... 149, which is longer than every block. The values for
+/// the long key and for SHA-3 come from Python's hmac.
+@test fn knownTags() {
+    local long: [u8; 150] = [0; 150]
+    for i in 0..150 as usize { long[i] = i as u8 }
+    assert!(tagOf(DIGEST_SHA256, "Jefe", 4).equals("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    assert!(tagOf(DIGEST_SHA256, &long[0], 150).equals("d82f8f18ce95cc7b30a7adc3be36a622835cd398e0ed7196a0385fc63a844845"))
+    assert!(tagOf(DIGEST_SHA224, "Jefe", 4).equals("a30e01098bc6dbbf45690f3a7e9e6d0f8bbea2a39e6148008fd05e44"))
+    assert!(tagOf(DIGEST_SHA224, &long[0], 150).equals("26d63686f24b27dc2edd13dea9b09d357a8fe61f46a23969d896a849"))
+    assert!(tagOf(DIGEST_SHA384, "Jefe", 4).equals(
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"))
+    assert!(tagOf(DIGEST_SHA384, &long[0], 150).equals(
+        "9f5fe27e90a711536db7fca929aa1bb0f33f01b001ea58bfaaa31e554dde7ccb71bd3b30a0d3bb1a3f9f834b97efcca3"))
+    assert!(tagOf(DIGEST_SHA512, "Jefe", 4).equals(
+        "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"))
+    assert!(tagOf(DIGEST_SHA512, &long[0], 150).equals(
+        "b341fa70f1fed291903486708899e7458b3aa5d0c16b7246678858e3bd281a4066b650028a12e95c4f8293939d74091332c0f259aa4be6abf7a3c74eb536fc3e"))
+    assert!(tagOf(DIGEST_SHA512_224, "Jefe", 4).equals("4a530b31a79ebcce36916546317c45f247d83241dfb818fd37254bde"))
+    assert!(tagOf(DIGEST_SHA512_256, "Jefe", 4).equals("6df7b24630d5ccb2ee335407081a87188c221489768fa2020513b2d593359456"))
+    assert!(tagOf(DIGEST_SHA3_224, "Jefe", 4).equals("7fdb8dd88bd2f60d1b798634ad386811c2cfc85bfaf5d52bbace5e66"))
+    assert!(tagOf(DIGEST_SHA3_224, &long[0], 150).equals("7dda6bced3a15713ab1ec1fd354312bffaa5ef3046f5f92fb63392ca"))
+    assert!(tagOf(DIGEST_SHA3_512, "Jefe", 4).equals(
+        "5a4bfeab6166427c7a3647b747292b8384537cdb89afb3bf5665e4c5e709350b287baec921fd7ca0ee7a0c31d022a95e1fc92ba9d77df883960275beb4e62024"))
+}
+
+@test fn verifyRefuses() {
+    local k: HmacKey = HmacKey { }
+    assert!(hmacKeyInit(&k, DIGEST_SHA512, "key", 3))
+    local tag: [u8; 64] = [0; 64]
+    hmacWith(&k, "message", 7, &tag[0])
+    assert!(hmacVerify(&k, "message", 7, &tag[0], 64))
+    assert!(!hmacVerify(&k, "message", 7, &tag[0], 63))
+    assert!(!hmacVerify(&k, "massage", 7, &tag[0], 64))
+    tag[63] ^= 1
+    assert!(!hmacVerify(&k, "message", 7, &tag[0], 64))
+    assert!(!hmacKeyInit(&k, DIGEST_SHA3_224, "key", 3))
+}
+
+#endif
