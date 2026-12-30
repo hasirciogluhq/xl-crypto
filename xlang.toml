@@ -1,0 +1,7 @@
+[package]
+name = "github.com/hasirciogluhq/xl-crypto"
+description = "Hashes, MACs, ciphers, key exchange, signatures and X.509"
+license = "Apache-2.0"
+root = "src"
+
+[dependencies]

@@ -1,0 +1,30 @@
+name: ci
+
+# Type-checks the package, runs its tests on Linux, Windows and macOS, and checks on Linux that no time depends on a secret.
+# release.yml calls it for every push to main.
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      runners: '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "macos-15"]'
+      run: |
+        xl check src/index.xl
+        xl test
+
+  # The time and the memory accesses must not depend on a secret, in the code the compiler makes for each CPU.
+  constant-time:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      runners: '["ubuntu-24.04", "ubuntu-24.04-arm"]'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends valgrind
+        XL_STD="$XLANG_STD" test/ct/run.sh
