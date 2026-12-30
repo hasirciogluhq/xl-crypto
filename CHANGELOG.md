@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-crypto/compare/v0.1.0...v0.2.0) (2026-12-30)
+
+
+### Features
+
+* **sig:** public ECDSA keys prepared once, 2.5 times as fast to verify with ([1db8da8](https://github.com/hasirciogluhq/xl-crypto/commit/1db8da8313b1eb6dfaf3063e71ec0c7800e9812b))
+
+
+### Performance
+
+* **field:** square and reduce 16 limbs in one arm64 function each, a quarter off RSA-2048 signing ([63b1d3d](https://github.com/hasirciogluhq/xl-crypto/commit/63b1d3daffe2357a43ec745401733987bebb5801))
+
 ## 0.1.0 (2026-12-30)
 
 
