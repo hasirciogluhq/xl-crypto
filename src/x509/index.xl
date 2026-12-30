@@ -2,6 +2,7 @@
 // private key parsing (PKCS#1 RFC 8017, PKCS#8 RFC 5208 https://www.rfc-editor.org/rfc/rfc5208, SEC1 https://www.secg.org/sec1-v2.pdf).
 export * from "x509"
 export * from "privkey"
+export * from "pubkey"
 export * from "names"
 export * from "csr"
 export * from "crl"

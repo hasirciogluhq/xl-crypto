@@ -24,6 +24,8 @@ export define KEY_NONE = 0
 export define KEY_RSA = 1
 export define KEY_EC_P256 = 2
 export define KEY_EC_P384 = 3
+export define KEY_EC_P521 = 4
+export define KEY_ED25519 = 5
 
 /// keyUsage bit 5: keyCertSign.
 define KU_KEY_CERT_SIGN = 5
@@ -48,7 +50,7 @@ export struct Cert {
     rsaNLen: usize
     rsaE: *u8
     rsaELen: usize
-    ecPoint: *u8             // 04 || X || Y
+    ecPoint: *u8             // 04 || X || Y; for Ed25519 the 32 bytes of the key
     ecPointLen: usize
     hasBasic: bool            // basicConstraints present
     isCa: bool
@@ -221,6 +223,14 @@ export fn parseSpki(c: *Cert, spki: *Tlv) -> bool {
     rsaOid[6] = 0x01
     rsaOid[7] = 0x01
     rsaOid[8] = 0x01
+    local edOid: [u8; 3] = [0x2b, 0x65, 0x70]                  // id-Ed25519 1.3.101.112 (RFC 8410 section 3)
+    if oidIs(&alg, &edOid[0], 3) {
+        if keyLen != 32 { return false }
+        c.keyType = KEY_ED25519
+        c.ecPoint = key
+        c.ecPointLen = keyLen
+        return true
+    }
     if oidIs(&alg, &rsaOid[0], 9) {
         local seq: Tlv = Tlv { }
         local n: Tlv = Tlv { }
@@ -263,10 +273,13 @@ export fn parseSpki(c: *Cert, spki: *Tlv) -> bool {
         p384[2] = 0x04
         p384[3] = 0x00
         p384[4] = 0x22
+        local p521: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x23]
         if oidIs(&curve, &p256[0], 8) && keyLen == 65 && key[0] == 4 {
             c.keyType = KEY_EC_P256
         } else if oidIs(&curve, &p384[0], 5) && keyLen == 97 && key[0] == 4 {
             c.keyType = KEY_EC_P384
+        } else if oidIs(&curve, &p521[0], 5) && keyLen == 133 && key[0] == 4 {
+            c.keyType = KEY_EC_P521
         } else {
             return true         // some other curve: parsed, but `keyType` stays KEY_NONE
         }

@@ -13,7 +13,7 @@ Hashes, MACs, ciphers, key exchange, signatures and X.509, for [xlang](https://g
 | `kex` | X25519, X448, ML-KEM-768 and ML-KEM-1024 |
 | `sig` | RSA (PKCS#1 v1.5, PSS, OAEP, key generation), ECDSA and ECDH, Ed25519, Ed448 |
 | `kdf` | HKDF, PBKDF2, scrypt, the one-step KDFs |
-| `x509` | Certificates, requests, revocation lists, private and public keys |
+| `x509` | Certificates, requests, revocation lists, private and public keys (RSA, P-256, P-384, P-521, Ed25519) |
 
 MD5, MD4, SHA-1 and AES-ECB are there for old formats only. Do not choose them for something new.
 

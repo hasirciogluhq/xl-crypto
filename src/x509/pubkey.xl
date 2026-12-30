@@ -1,0 +1,40 @@
+// x509/pubkey: public keys from PEM text.
+//   SubjectPublicKeyInfo  `-----BEGIN PUBLIC KEY-----`      (RSA, EC P-256 / P-384 / P-521 or Ed25519 inside)
+//   PKCS#1                `-----BEGIN RSA PUBLIC KEY-----`  (RSA)
+//   certificate           `-----BEGIN CERTIFICATE-----`     (the key inside; nothing about the certificate is checked)
+from "x509" import Cert, Tlv, derRead, parseSpki, x509Parse, KEY_NONE, KEY_RSA
+from "std/encoding/pem" import pemNext
+
+/// RSAPublicKey (RFC 8017 appendix A.1.1): SEQUENCE { n, e }.
+fn fromPkcs1(der: *u8, len: usize, key: *Cert) -> bool {
+    local seq: Tlv = Tlv { }
+    local n: Tlv = Tlv { }
+    local e: Tlv = Tlv { }
+    if !derRead(der, len, &seq) || seq.tag != 0x30 { return false }
+    if !derRead(seq.body, seq.len, &n) || n.tag != 0x02 { return false }
+    if !derRead(&seq.body[n.total], seq.len - n.total, &e) || e.tag != 0x02 { return false }
+    key.keyType = KEY_RSA
+    key.rsaN = n.body
+    key.rsaNLen = n.len
+    key.rsaE = e.body
+    key.rsaELen = e.len
+    return true
+}
+
+/// Reads the first public key in the PEM `text[0..len]` into the key fields of `key`. They point into `der[0..cap]`, which gets the decoded
+/// bytes and must outlive `key`. False when there is none, it does not fit or it is of an unsupported kind.
+export fn pubKeyParsePem(text: *u8, len: usize, der: *u8, cap: usize, key: *Cert) -> bool {
+    key.keyType = KEY_NONE
+    local pos: usize = 0
+    local n = pemNext(text, len, &pos, "PUBLIC KEY", der, cap)
+    if n > 0 {
+        local spki: Tlv = Tlv { }
+        return derRead(der, n, &spki) && spki.tag == 0x30 && parseSpki(key, &spki) && key.keyType != KEY_NONE
+    }
+    pos = 0
+    n = pemNext(text, len, &pos, "RSA PUBLIC KEY", der, cap)
+    if n > 0 { return fromPkcs1(der, n, key) }
+    pos = 0
+    n = pemNext(text, len, &pos, "CERTIFICATE", der, cap)
+    return n > 0 && x509Parse(key, der, n) && key.keyType != KEY_NONE
+}

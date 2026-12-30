@@ -1,20 +1,20 @@
 // x509/privkey: private keys for a TLS server, parsed from PEM or DER.
-//   PKCS#8   `-----BEGIN PRIVATE KEY-----`      (RSA or EC P-256 / P-384 inside)
+//   PKCS#8   `-----BEGIN PRIVATE KEY-----`      (RSA, EC P-256 / P-384 / P-521 or Ed25519 inside)
 //   PKCS#1   `-----BEGIN RSA PRIVATE KEY-----`  (RSA)
-//   SEC1     `-----BEGIN EC PRIVATE KEY-----`   (EC P-256 / P-384)
+//   SEC1     `-----BEGIN EC PRIVATE KEY-----`   (EC P-256 / P-384 / P-521)
 // Encrypted keys (`ENCRYPTED PRIVATE KEY`) are not supported. The key bytes live in the `PrivKey`,
 // nothing else is allocated.
-from "x509" import Tlv, derRead, KEY_NONE, KEY_RSA, KEY_EC_P256, KEY_EC_P384
+from "x509" import Tlv, derRead, KEY_NONE, KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
 from "../sig/rsacore" import RsaKey, RsaNumber, rsaKeyInit, rsaKeyInitPrimes
 from "std/encoding/pem" import pemNext
 
 define MAX_DER = 4608
 
 export struct PrivKey {
-    keyType: i32              // KEY_RSA, KEY_EC_P256 or KEY_EC_P384 (from `x509/x509`)
+    keyType: i32              // a KEY_ constant of `x509/x509`
     n: [u8; 512]             // RSA modulus (leading zeros removed)
     nLen: usize
-    d: [u8; 512]             // RSA private exponent, or the EC private scalar (curve size, left padded)
+    d: [u8; 512]             // RSA private exponent, the EC private scalar (curve size, left padded) or the Ed25519 seed
     dLen: usize
     // The rest of an RSA key (RFC 8017 appendix A.1.2), leading zeros removed. `pLen` is 0 when the file has no usable primes.
     e: [u8; 16]
@@ -59,13 +59,15 @@ fn copy(dst: *u8, src: *u8, n: usize) {
     }
 }
 
-/// Curve of a named-curve OID (`prime256v1`, `secp384r1`), or KEY_NONE.
+/// Curve of a named-curve OID (`prime256v1`, `secp384r1`, `secp521r1`), or KEY_NONE.
 fn curveOf(t: *Tlv) -> i32 {
     local p256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
     local p384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+    local p521: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x23]
     if t.tag != 0x06 { return KEY_NONE }
     if t.len == 8 && same(t.body, &p256[0], 8) { return KEY_EC_P256 }
     if t.len == 5 && same(t.body, &p384[0], 5) { return KEY_EC_P384 }
+    if t.len == 5 && same(t.body, &p521[0], 5) { return KEY_EC_P521 }
     return KEY_NONE
 }
 
@@ -131,9 +133,7 @@ fn ecFromSec1(der: *u8, len: usize, hint: i32, k: *PrivKey) -> bool {
             if derRead(params.body, params.len, &oid) { curve = curveOf(&oid) }
         }
     }
-    local size: usize = 32
-    if curve == KEY_EC_P384 { size = 48 }
-    if curve != KEY_EC_P256 && curve != KEY_EC_P384 { return false }
+    local size: usize = curve == KEY_EC_P256 ? 32 : curve == KEY_EC_P384 ? 48 : curve == KEY_EC_P521 ? 66 : 0
     if priv.len == 0 || priv.len > size { return false }
     local pad: usize = size - priv.len
     local i: usize = 0
@@ -148,10 +148,22 @@ fn ecFromSec1(der: *u8, len: usize, hint: i32, k: *PrivKey) -> bool {
     return true
 }
 
+/// CurvePrivateKey (RFC 8410 section 7, https://www.rfc-editor.org/rfc/rfc8410): an OCTET STRING with the seed.
+fn ed25519FromSeed(der: *u8, len: usize, k: *PrivKey) -> bool {
+    local seed: Tlv = Tlv { }
+    if !derRead(der, len, &seed) || seed.tag != 0x04 || seed.len != 32 { return false }
+    copy(&k.d[0], seed.body, 32)
+    k.dLen = 32
+    k.nLen = 0
+    k.keyType = KEY_ED25519
+    return true
+}
+
 /// PrivateKeyInfo (PKCS#8): SEQUENCE { 0, SEQUENCE { algorithm OID, parameters }, OCTET STRING }.
 fn fromPkcs8(der: *u8, len: usize, k: *PrivKey) -> bool {
     local rsaOid: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
     local ecOid: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+    local edOid: [u8; 3] = [0x2b, 0x65, 0x70]
     local seq: Tlv = Tlv { }
     if !derRead(der, len, &seq) || seq.tag != 0x30 { return false }
     local ver: Tlv = Tlv { }
@@ -176,11 +188,12 @@ fn fromPkcs8(der: *u8, len: usize, k: *PrivKey) -> bool {
         }
         return ecFromSec1(key.body, key.len, curve, k)
     }
+    if oid.len == 3 && same(oid.body, &edOid[0], 3) { return ed25519FromSeed(key.body, key.len, k) }
     return false
 }
 
 /// Parses the first private key in the PEM `text[0..len]`. False when none is found or it is
-/// unsupported (encrypted, Ed25519, other curves).
+/// unsupported (encrypted, other curves).
 export fn privKeyParsePem(text: *u8, len: usize, k: *PrivKey) -> bool {
     local der: [u8; 4608] = [0; 4608]
     k.keyType = KEY_NONE

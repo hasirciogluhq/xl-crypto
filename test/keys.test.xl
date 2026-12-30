@@ -1,0 +1,84 @@
+// Keys in PEM text: every private key signs something that its public key, read from its own text, accepts. OpenSSL made the texts.
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
+from "keys" import RSA, RSA_PUBLIC, RSA_PKCS1, RSA_PKCS1_PUBLIC, P256, P256_PUBLIC, P256_CERTIFICATE, P384, P384_PUBLIC
+from "keys" import P521, P521_PUBLIC, P521_SEC1, ED25519, ED25519_PUBLIC
+from "../src/x509" import PrivKey, privKeyParsePem, privKeyRsa, pubKeyParsePem, Cert, KEY_RSA, KEY_EC_P256, KEY_EC_P384, KEY_EC_P521, KEY_ED25519
+from "../src/sig" import RsaKey, rsaSignPkcs1With, rsaVerifyPkcs1, ecdsaSignDeterministic, ecdsaVerify, ECDSA_P256, ECDSA_P384, ECDSA_P521
+from "../src/sig" import ed25519Sign, ed25519Verify
+from "../src/hash" import digest, DIGEST_SHA256
+
+fn read(text: str, k: *PrivKey) -> bool { return privKeyParsePem(text.ptr, text.len, k) }
+
+fn curvePair(privateText: str, publicText: str, keyType: i32, curve: i32, size: usize) -> bool {
+    local k: PrivKey = PrivKey { }
+    local c: Cert = Cert { }
+    local der: [u8; 1024] = [0; 1024]
+    if !read(privateText, &k) || k.keyType != keyType || k.dLen != size { return false }
+    if !pubKeyParsePem(publicText.ptr, publicText.len, &der[0], 1024, &c) || c.keyType != keyType { return false }
+    local hash: [u8; 32] = [0; 32]
+    digest(DIGEST_SHA256, "abc", 3, &hash[0])
+    local r: [u8; 66] = [0; 66]
+    local s: [u8; 66] = [0; 66]
+    return ecdsaSignDeterministic(curve, &k.d[0], DIGEST_SHA256, &hash[0], &r[0], &s[0])
+        && ecdsaVerify(curve, &c.ecPoint[1], &c.ecPoint[1 + size], &hash[0], 32, &r[0], &s[0])
+}
+
+fn testCurves(t: *T) {
+    expect(t, curvePair(P256, P256_PUBLIC, KEY_EC_P256, ECDSA_P256, 32), "P-256")
+    expect(t, curvePair(P256, P256_CERTIFICATE, KEY_EC_P256, ECDSA_P256, 32), "P-256 from a certificate")
+    expect(t, curvePair(P384, P384_PUBLIC, KEY_EC_P384, ECDSA_P384, 48), "P-384")
+    expect(t, curvePair(P521, P521_PUBLIC, KEY_EC_P521, ECDSA_P521, 66), "P-521")
+    expect(t, curvePair(P521_SEC1, P521_PUBLIC, KEY_EC_P521, ECDSA_P521, 66), "P-521 in SEC1 form")
+    expect(t, !curvePair(P384, P256_PUBLIC, KEY_EC_P384, ECDSA_P384, 48), "keys of two curves")
+}
+
+fn testEd25519(t: *T) {
+    local k: PrivKey = PrivKey { }
+    local c: Cert = Cert { }
+    local der: [u8; 1024] = [0; 1024]
+    expect(t, read(ED25519, &k) && k.keyType == KEY_ED25519, "private key")
+    expect(t, pubKeyParsePem(ED25519_PUBLIC.ptr, ED25519_PUBLIC.len, &der[0], 1024, &c) && c.keyType == KEY_ED25519, "public key")
+    local sig: [u8; 64] = [0; 64]
+    ed25519Sign(&k.d[0], "abc", 3, &sig[0])
+    expect(t, ed25519Verify(c.ecPoint, "abc", 3, &sig[0]), "signature")
+}
+
+fn rsaPair(privateText: str, publicText: str) -> bool {
+    local k: PrivKey = PrivKey { }
+    local key: RsaKey = RsaKey { }
+    local c: Cert = Cert { }
+    local der: [u8; 1024] = [0; 1024]
+    if !read(privateText, &k) || !privKeyRsa(&k, &key) { return false }
+    if !pubKeyParsePem(publicText.ptr, publicText.len, &der[0], 1024, &c) || c.keyType != KEY_RSA { return false }
+    local hash: [u8; 32] = [0; 32]
+    digest(DIGEST_SHA256, "abc", 3, &hash[0])
+    local sig: [u8; 512] = [0; 512]
+    local n = rsaSignPkcs1With(&key, DIGEST_SHA256, &hash[0], 32, &sig[0])
+    return n == 256 && rsaVerifyPkcs1(c.rsaN, c.rsaNLen, c.rsaE, c.rsaELen, &sig[0], n, DIGEST_SHA256, &hash[0], 32)
+}
+
+fn testRsa(t: *T) {
+    expect(t, rsaPair(RSA, RSA_PUBLIC), "PKCS#8 and SubjectPublicKeyInfo")
+    expect(t, rsaPair(RSA_PKCS1, RSA_PKCS1_PUBLIC), "PKCS#1")
+}
+
+fn testRefused(t: *T) {
+    local k: PrivKey = PrivKey { }
+    local c: Cert = Cert { }
+    local der: [u8; 1024] = [0; 1024]
+    expect(t, !read(P256_PUBLIC, &k), "a public key is no private key")
+    expect(t, !pubKeyParsePem(P256.ptr, P256.len, &der[0], 1024, &c), "a private key is no public key")
+    expect(t, !pubKeyParsePem("", 0, &der[0], 1024, &c), "no text")
+    expect(t, !pubKeyParsePem(RSA_PUBLIC.ptr, RSA_PUBLIC.len, &der[0], 293, &c), "one byte too long for the buffer")
+    expect(t, pubKeyParsePem(RSA_PUBLIC.ptr, RSA_PUBLIC.len, &der[0], 294, &c), "a buffer that just fits")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "curves", testCurves)
+    test(&s, "ed25519", testEd25519)
+    test(&s, "rsa", testRsa)
+    test(&s, "refused", testRefused)
+    return suiteRun(&s)
+}
