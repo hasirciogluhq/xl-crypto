@@ -412,6 +412,33 @@ fn fold521(l: *Lines) {
     l.close("in(\"x0\") r, in(\"x1\") t", 2, 15)
 }
 
+/// Eight rows of a product: adds a[8] * b[8], for a in registers from `a` on and b[k] at limb `digits` + k behind the pointer in register
+/// `source`. Limb k of the sum is in register `sum` + (`turn` + k) % 9 before, with a carry in the ninth, and the lower eight limbs go
+/// behind the pointer in register `target`, from limb `done` on. The upper eight are in `sum` + (`turn` + 8 + k) % 9 after it. Writes `t`
+/// and the register after it.
+fn eightRows(l: *Lines, a: usize, sum: usize, turn: usize, source: usize, digits: usize, target: usize, done: usize, t: usize) {
+    local digit = t + 1
+    for i in 0..8 as usize {
+        l.word("ldr", digit, source, digits + i)
+        for j in 0..8 as usize {
+            local at = sum + (turn + i + j) % 9
+            l.three("mul", t, a + j, digit)
+            l.three(j == 0 ? "adds" : "adcs", at, at, t)
+        }
+        local top = sum + (turn + i + 8) % 9
+        l.three("adc", top, top, ZERO)
+        for j in 0..8 as usize {
+            local at = sum + (turn + i + j + 1) % 9
+            l.three("umulh", t, a + j, digit)
+            l.three(j == 0 ? "adds" : "adcs", at, at, t)
+        }
+        local lowest = sum + (turn + i) % 9
+        l.word("str", lowest, target, done + i)
+        // What was in the sum may push that of a row one bit above nine limbs; that bit is where the next row starts its top limb.
+        if i < 7 { l.three("adc", lowest, ZERO, ZERO) }
+    }
+}
+
 /// addProduct8: r[n] += a[n] * b[8], for an n that is a multiple of 8, with the eight limbs of `carry` added at the bottom; what goes above r
 /// is left there. A round takes eight limbs of a and all of b, and finds eight limbs of the sum, which stay in registers until they are
 /// complete.
@@ -431,23 +458,7 @@ fn longRows(l: *Lines) {
         l.three("adcs", SUM + 2 * i + 1, SUM + 2 * i + 1, DIGIT)
     }
     l.three("adc", SUM + 8, ZERO, ZERO)
-    for i in 0..8 as usize {
-        l.word("ldr", DIGIT, 3, i)
-        for j in 0..8 as usize {
-            local at = SUM + (i + j) % 9
-            l.three("mul", T, LIMBS + j, DIGIT)
-            l.three(j == 0 ? "adds" : "adcs", at, at, T)
-        }
-        l.three("adc", SUM + (i + 8) % 9, SUM + (i + 8) % 9, ZERO)
-        for j in 0..8 as usize {
-            local at = SUM + (i + j + 1) % 9
-            l.three("umulh", T, LIMBS + j, DIGIT)
-            l.three(j == 0 ? "adds" : "adcs", at, at, T)
-        }
-        l.word("str", SUM + i, 0, i)
-        // r and `carry` together may push the sum of a row one bit above nine limbs; that bit is where the next row starts its top limb.
-        if i < 7 { l.three("adc", SUM + i, ZERO, ZERO) }
-    }
+    eightRows(l, LIMBS, SUM, 0, 3, 0, 0, 0, T)
     // Limbs 8 to 15 are in registers 8 and 0 to 6 of the nine; they go to 0 to 7 for the next round.
     for i in 0..7 as usize { l.two("mov", SUM + 7 - i, SUM + 6 - i) }
     l.two("mov", SUM, SUM + 8)
@@ -471,6 +482,131 @@ fn longRows(l: *Lines) {
     }
     for i in 0..8 as usize { l.word("str", W + (i + 8) % 9, 3, i) }
     l.close("in(\"x0\") t, in(\"x1\") m, in(\"x2\") low, in(\"x3\") carry", M, W + 12)
+}
+
+/// reduction16, for the primes of a 2048-bit RSA key: `reduce8` and a round of `addProduct8` twice, with the limbs between them in registers,
+/// and the last subtraction.
+fn reduction16(l: *Lines) {
+    const M: usize = 4                                          // eight limbs of m, the lower or the upper ones
+    const W: usize = 12                                         // a window of nine limbs
+    const T: usize = 21
+    const DIGIT: usize = 22
+    const OVER: usize = 24                                      // the carry into the next limb above both rounds
+    l.open(String("reduction16"), "r: *u64, t: *u64, m: *u64, low: u64")
+    l.two("mov", OVER, ZERO)
+    for at in [0, 8] {
+        local low = *at as usize
+        l.load(M, 8, 2)
+        for i in 0..4 as usize { l.pair("ldp", W + 2 * i, W + 2 * i + 1, 1, low + 2 * i) }
+        for i in 0..8 as usize {
+            l.two("mov", W + (i + 8) % 9, ZERO)
+            reductionRow(l, 8, M, 3, W, 9, i, T)
+            l.word("str", DIGIT, 1, low + i)
+        }
+        // Limb k of the rest is in register W + (8 + k) % 9 now.
+        for i in 0..4 as usize { l.pair("ldp", M + 2 * i, M + 2 * i + 1, 2, 8 + 2 * i) }
+        for i in 0..4 as usize {
+            l.pair("ldp", T, DIGIT, 1, low + 8 + 2 * i)
+            l.three(i == 0 ? "adds" : "adcs", W + (8 + 2 * i) % 9, W + (8 + 2 * i) % 9, T)
+            l.three("adcs", W + (9 + 2 * i) % 9, W + (9 + 2 * i) % 9, DIGIT)
+        }
+        l.three("adc", W + 7, ZERO, ZERO)
+        eightRows(l, M, W, 8, 1, low, 1, low + 8, T)
+        l.oneAnd("cmp", OVER, "#1")
+        for i in 0..4 as usize {
+            local first = W + (7 + 2 * i) % 9
+            local second = W + (8 + 2 * i) % 9
+            l.pair("ldp", T, DIGIT, 1, low + 16 + 2 * i)
+            l.three("adcs", first, first, T)
+            l.three("adcs", second, second, DIGIT)
+            l.pair("stp", first, second, 1, low + 16 + 2 * i)
+        }
+        l.oneAnd("cset", OVER, "cs")
+    }
+    // The sum less m in 16 registers, and the sum itself where that is negative.
+    for i in 0..8 as usize {
+        l.pair("ldp", 20, 21, 1, 16 + 2 * i)
+        l.pair("ldp", 22, 23, 2, 2 * i)
+        l.three(i == 0 ? "subs" : "sbcs", 4 + 2 * i, 20, 22)
+        l.three("sbcs", 5 + 2 * i, 21, 23)
+    }
+    l.three("sbcs", ZERO, OVER, ZERO)
+    for i in 0..8 as usize {
+        l.pair("ldp", 20, 21, 1, 16 + 2 * i)
+        l.threeAnd("csel", 4 + 2 * i, 4 + 2 * i, 20, "cs")
+        l.threeAnd("csel", 5 + 2 * i, 5 + 2 * i, 21, "cs")
+        l.pair("stp", 4 + 2 * i, 5 + 2 * i, 0, 2 * i)
+    }
+    l.close("in(\"x0\") r, in(\"x1\") t, in(\"x2\") m, in(\"x3\") low", M, OVER + 1)
+}
+
+/// square16, for the primes of a 2048-bit RSA key: the products of two different limbs once, then their double with the squares. Limb k of the
+/// sum is in register W + k % 9 until it is complete.
+fn square16(l: *Lines) {
+    const A: usize = 2                                          // eight limbs of a, the lower or the upper ones
+    const W: usize = 10
+    const T: usize = 19
+    l.open(String("square16"), "r: *u64, a: *u64")
+    l.load(A, 8, 1)
+    triangle(l, A, W, 0, T)
+    l.two("mov", W + 15 % 9, ZERO)
+    l.two("mov", W + 16 % 9, ZERO)
+    eightRows(l, A, W, 8, 1, 8, 0, 8, T)
+    for i in 0..4 as usize { l.pair("ldp", A + 2 * i, A + 2 * i + 1, 1, 8 + 2 * i) }
+    l.word("str", W + 16 % 9, 0, 16)
+    triangle(l, A, W, 16, T)
+
+    const EVEN: usize = 10
+    const ODD: usize = 11
+    const LOW: usize = 12
+    const HIGH: usize = 13
+    const TWICE: usize = 14
+    const BEFORE: usize = 15
+    l.pair("ldp", A, A + 1, 1, 0)
+    l.word("ldr", BEFORE, 0, 1)
+    l.three("mul", LOW, A, A)
+    l.three("umulh", HIGH, A, A)
+    l.threeAnd("extr", TWICE, BEFORE, ZERO, "#63")
+    l.three("adds", HIGH, HIGH, TWICE)
+    l.pair("stp", LOW, HIGH, 0, 0)
+    for i in 1..16 as usize {
+        if i % 2 == 0 { l.pair("ldp", A, A + 1, 1, i) }
+        if i < 15 { l.pair("ldp", EVEN, ODD, 0, 2 * i) } else { l.word("ldr", EVEN, 0, 30) }
+        l.three("mul", LOW, A + i % 2, A + i % 2)
+        l.three("umulh", HIGH, A + i % 2, A + i % 2)
+        l.threeAnd("extr", TWICE, EVEN, BEFORE, "#63")
+        l.three("adcs", LOW, LOW, TWICE)
+        l.threeAnd("extr", TWICE, i < 15 ? ODD : ZERO, EVEN, "#63")
+        l.three("adcs", HIGH, HIGH, TWICE)
+        l.pair("stp", LOW, HIGH, 0, 2 * i)
+        if i < 15 { l.two("mov", BEFORE, ODD) }
+    }
+    l.close("in(\"x0\") r, in(\"x1\") a", A, T + 2)
+}
+
+/// Adds the products of two different limbs of a[8], in registers from `a` on, to the sum from limb `base` on, and writes its limbs base + 1
+/// to base + 14 behind x0. For a base of 0 there is no sum yet. Writes `t`.
+fn triangle(l: *Lines, a: usize, w: usize, base: usize, t: usize) {
+    for i in 0..7 as usize {
+        local top = w + (base + i + 8) % 9
+        for j in i + 1..8 {
+            local at = w + (base + i + j) % 9
+            if base + i == 0 {
+                l.three("mul", at, a, a + j)
+            } else {
+                l.three("mul", t, a + i, a + j)
+                l.three(j == i + 1 ? "adds" : "adcs", at, at, t)
+            }
+        }
+        if base + i == 0 { l.two("mov", top, ZERO) } else { l.three("adc", top, ZERO, ZERO) }
+        for j in i + 1..8 {
+            local at = w + (base + i + j + 1) % 9
+            l.three("umulh", t, a + i, a + j)
+            l.three(j == i + 1 ? "adds" : "adcs", at, at, t)
+        }
+        l.word("str", w + (base + 2 * i + 1) % 9, 0, base + 2 * i + 1)
+        l.word("str", w + (base + 2 * i + 2) % 9, 0, base + 2 * i + 2)
+    }
 }
 
 /// The loops over eight limbs that go with the rows: r = a + b, r = 2 r + a, and r = a less m when that is not negative. n is a multiple
@@ -631,6 +767,8 @@ fn divisionSteps(l: *Lines) {
     sums25519(&l)
     fold521(&l)
     longRows(&l)
+    reduction16(&l)
+    square16(&l)
     eightAtATime(&l)
     picks(&l)
     divisionSteps(&l)
