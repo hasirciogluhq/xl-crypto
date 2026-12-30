@@ -1,0 +1,66 @@
+// field/digits: a scalar as signed digits, for the sums of multiples in `curve` and in sig/ed25519. A negative multiple costs no more than
+// its positive one on these curves, so a table needs half the entries.
+from "../bignum" import bnBitsAt
+from "limbs" import choose, maskOf
+from "std/testing/assert" import assert
+
+/// Bits of a scalar that go into one digit, and how many multiples a digit asks for: 1 to 16, or their negatives.
+export define WINDOW = 5
+export define MULTIPLES = 16
+
+/// Digit i of k (`n` limbs) after Booth (https://doi.org/10.1093/qjmam/4.2.236): the size, from 0 to 16, and 1 when it is negative, else 0.
+/// The sum of digit i times 32^i is k. It takes the five bits and the one below them, the same work for every k.
+@inline export fn digitAt(k: *u64, n: usize, i: usize) -> (u64, u64) {
+    return booth(i == 0 ? bnBitsAt(k, n, 0, WINDOW) << 1 : bnBitsAt(k, n, i * WINDOW - 1, WINDOW + 1))
+}
+
+/// The top bit of the six counts -16 here and 32 in the digit above; the lowest one is the top bit of the digit below.
+@inline fn booth(bits: u64) -> (u64, u64) {
+    local negative = bits >> 5
+    local up = choose(maskOf(negative), 63 - bits, bits)
+    return ((up + 1) >> 1, negative)
+}
+
+@proof fn boothIsTheSumOfItsBits() {
+    local bits = __builtin_any<u64>()
+    assume(bits < 64)
+    local (size, negative) = booth(bits)
+    local value = negative == 1 ? -(size as i64) : size as i64
+    assert!(size <= 16 && negative <= 1)
+    assert!(value == ((bits >> 1 & 15) + (bits & 1)) as i64 - 16 * (bits >> 5) as i64)
+}
+
+/// The digits of a public number of up to 521 bits in non-adjacent form: 0, or odd and from -15 to 15, with at least four zeros after each
+/// one that is not 0; the sum of out[i] 2^i is k. Gives the number of digits up to the last that is not 0. `out` is all 0 before.
+export fn sparseDigits(out: *i8, k: *u64, n: usize) -> usize {
+    local carry: u64 = 0
+    local length: usize = 0
+    local i: usize = 0
+    while i <= 64 * n && i < 522 {
+        if bnBitsAt(k, n, i, 1) == carry {
+            i++
+            continue
+        }
+        local (digit, over) = sparseDigit(bnBitsAt(k, n, i, WINDOW), carry)
+        out[i] = digit
+        carry = over
+        length = i + 1
+        i += WINDOW
+    }
+    return length
+}
+
+/// Five bits and a carry as an odd digit and the carry into the next five.
+@inline fn sparseDigit(bits: u64, carry: u64) -> (i8, u64) {
+    local d = (bits + carry) as i32
+    return ((d > 16 ? d - 32 : d) as i8, (d > 16) as u64)
+}
+
+@proof fn sparseDigitKeepsTheSum() {
+    local bits = __builtin_any<u64>()
+    local carry = __builtin_any<u64>()
+    assume(bits < 32 && carry <= 1 && (bits & 1) != carry)
+    local (digit, over) = sparseDigit(bits, carry)
+    assert!(digit as i64 + 32 * over as i64 == (bits + carry) as i64)
+    assert!(digit >= -15 && digit <= 15 && digit % 2 != 0)
+}

@@ -1,0 +1,231 @@
+// field/invert: 1/x modulo an odd number, after Bernstein and Yang, "Fast constant-time gcd computation and modular inversion"
+// (https://eprint.iacr.org/2019/266). Their division steps shrink a pair of numbers from (m, x) to (1 or -1, 0) by halves and
+// subtractions that look at the lowest bits only, so 62 steps are found out from one word of each number and then done to the
+// whole numbers at once, as a matrix.
+//
+// Constant time: the number of steps depends on the length of m, and a step is the same instructions for every x.
+from "std/testing/assert" import assert
+#if arch == "aarch64"
+from "arm64" import divisionSteps
+#endif
+
+/// Bits of a limb here, and steps of a round. The limbs are signed: all but the last are from 0 to 2^62 - 1, and the last one has the sign
+/// of the number.
+define BITS = 62
+const LOW: i64 = 0x3fffffffffffffff
+/// Limbs for a modulus of 4096 bits and two bits more.
+define MAX_SIGNED = 67
+
+/// What a round of steps does, and the state "delta" of the steps: 2^62 (f, g) becomes (u f + v g, q f + r g). |u| + |v| and |q| + |r| are at most 2^62.
+struct Matrix {
+    u: i64
+    v: i64
+    q: i64
+    r: i64
+    delta: i64
+}
+
+/// out = 1/x modulo the odd m of `bits` bits, for x below m, and 0 for 0; the numbers have `n` limbs, and `inverse` is 1/m mod 2^64. out
+/// may be x.
+export fn invert(out: *u64, x: *u64, m: *u64, inverse: u64, n: usize, bits: usize) {
+    local modulus: [i64; MAX_SIGNED] = [0; MAX_SIGNED]
+    local g: [i64; MAX_SIGNED] = [0; MAX_SIGNED]
+    local d: [i64; MAX_SIGNED] = [0; MAX_SIGNED]                // d x = f and e x = g, modulo m
+    local e: [i64; MAX_SIGNED] = [0; MAX_SIGNED]
+    local count = bits / BITS + 1
+    toSigned(&modulus[0], count, m, n)
+    toSigned(&g[0], count, x, n)
+    local f = modulus
+    e[0] = 1
+    // Theorem 11.2 of the paper: after this many steps g is 0.
+    local rounds = ((49 * bits + 80) / 17 + BITS - 1) / BITS
+    local s: Matrix = Matrix { delta: 1 }
+    for _ in 0..rounds {
+#if arch == "aarch64"
+        divisionSteps(&s as *i64, f[0] | f[1] << BITS, g[0] | g[1] << BITS)
+#else
+        steps(&s, f[0] | f[1] << BITS, g[0] | g[1] << BITS)
+#endif
+        applyToPair(&f[0], &g[0], &s, count)
+        applyToFactors(&d[0], &e[0], &s, &modulus[0], inverse as i64, count)
+    }
+    // d is above -2m and below m, and f is 1 or -1.
+    addWhereNegative(&d[0], &modulus[0], count)
+    negateWhere(&d[0], f[count - 1] >> 63, count)
+    addWhereNegative(&d[0], &modulus[0], count)
+    for i in 0..n {
+        local at = i * 64 / BITS
+        local shift = (i * 64 % BITS) as u64                    // at most 60, so two limbs are enough
+        out[i] = (d[at] as u64) >> shift | (at + 1 < count ? (d[at + 1] as u64) << (BITS as u64 - shift) : 0)
+    }
+}
+
+fn toSigned(out: *i64, count: usize, x: *u64, n: usize) {
+    for i in 0..count {
+        local at = i * BITS / 64
+        local shift = (i * BITS % 64) as u64
+        local word: u64 = at < n ? x[at] >> shift : 0
+        if shift != 0 && at + 1 < n { word |= x[at + 1] << (64 - shift) }
+        out[i] = word as i64 & LOW
+    }
+}
+
+/// The masks of one step, all ones or 0: whether g is odd, and whether it takes the place of f, which delta > 0 allows then.
+@inline fn choices(delta: i64, g: i64) -> (i64, i64) {
+    local odd = __builtin_wrappingSub(0, g & 1)
+    return (odd, odd & (__builtin_wrappingSub(0, delta) >> 63))
+}
+
+/// f and g after one step, with 2 g in place of g: (g, g - f) when they change places, else (f, g + f) for an odd g and (f, g) for an even
+/// one. A column of the matrix goes the same way.
+@inline fn step(f: i64, g: i64, odd: i64, swap: i64) -> (i64, i64) {
+    local twice = __builtin_wrappingAdd(g, __builtin_wrappingSub(f ^ swap, swap) & odd)
+    return (__builtin_wrappingAdd(f, twice & swap), twice)
+}
+
+@inline fn nextDelta(delta: i64, swap: i64) -> i64 {
+    return __builtin_wrappingAdd(__builtin_wrappingSub(delta ^ swap, swap), 1)
+}
+
+/// One step is the function "divstep" of the paper, section 8.
+@proof fn stepIsTheDivstepOfThePaper() {
+    local delta = __builtin_any<i64>()
+    local f = __builtin_any<i64>()
+    local g = __builtin_any<i64>()
+    assume(delta > -10000 && delta < 10000)
+    local (odd, swap) = choices(delta, g)
+    local (f2, twice) = step(f, g, odd, swap)
+    if delta > 0 && (g & 1) == 1 {
+        assert!(nextDelta(delta, swap) == 1 - delta && f2 == g && twice == __builtin_wrappingSub(g, f))
+    } else {
+        assert!(nextDelta(delta, swap) == 1 + delta && f2 == f)
+        assert!(twice == __builtin_wrappingAdd(g, (g & 1) == 1 ? f : 0))
+    }
+}
+
+#if arch != "aarch64"
+/// 62 steps on the lowest words of f and g, with f odd: writes the matrix, and delta goes on from the last round.
+fn steps(s: *Matrix, lowF: i64, lowG: i64) {
+    local delta = s.delta
+    local f = lowF
+    local g = lowG
+    local u: i64 = 1
+    local v: i64 = 0
+    local q: i64 = 0
+    local r: i64 = 1
+    for _ in 0..BITS {
+        local (odd, swap) = choices(delta, g)
+        local (f1, g1) = step(f, g, odd, swap)
+        local (u1, q1) = step(u, q, odd, swap)
+        local (v1, r1) = step(v, r, odd, swap)
+        delta = nextDelta(delta, swap)
+        // g is halved, and the matrix doubled instead: it keeps the steps times 2^62.
+        f = f1
+        g = g1 >> 1
+        u = u1 << 1
+        v = v1 << 1
+        q = q1
+        r = r1
+    }
+    s.u = u
+    s.v = v
+    s.q = q
+    s.r = r
+    s.delta = delta
+}
+#endif
+
+/// (low, high) + a b as a number of 128 bits with a sign.
+@inline fn addProduct(low: u64, high: i64, a: i64, b: i64) -> (u64, i64) {
+    local s = __builtin_wrappingAdd(low, __builtin_wrappingMul(a, b) as u64)
+    return (s, __builtin_wrappingAdd(__builtin_wrappingAdd(high, __builtin_mulHigh(a, b)), (s < low) as i64))
+}
+
+/// (low, high) / 2^62, rounded down.
+@inline fn shiftLimb(low: u64, high: i64) -> (u64, i64) {
+    return (low >> BITS | (high as u64) << (64 - BITS), high >> BITS)
+}
+
+/// (f, g) = (u f + v g, q f + r g) / 2^62, which has no remainder.
+fn applyToPair(f: *i64, g: *i64, s: *Matrix, count: usize) {
+    local lowF: u64 = 0
+    local highF: i64 = 0
+    local lowG: u64 = 0
+    local highG: i64 = 0
+    for i in 0..count {
+        local (f1, f2) = addProduct(lowF, highF, s.u, f[i])
+        local (f3, f4) = addProduct(f1, f2, s.v, g[i])
+        local (g1, g2) = addProduct(lowG, highG, s.q, f[i])
+        local (g3, g4) = addProduct(g1, g2, s.r, g[i])
+        if i > 0 {
+            f[i - 1] = f3 as i64 & LOW
+            g[i - 1] = g3 as i64 & LOW
+        }
+        local (f5, f6) = shiftLimb(f3, f4)
+        lowF = f5
+        highF = f6
+        local (g5, g6) = shiftLimb(g3, g4)
+        lowG = g5
+        highG = g6
+    }
+    f[count - 1] = lowF as i64
+    g[count - 1] = lowG as i64
+}
+
+/// (d, e) = (u d + v e, q d + r e) / 2^62 modulo m: a multiple of m makes the lowest limb 0 first. Both stay above -2m and below m, for
+/// which m is added once more for each of them that is negative.
+fn applyToFactors(d: *i64, e: *i64, s: *Matrix, m: *i64, inverse: i64, count: usize) {
+    local signD = d[count - 1] >> 63
+    local signE = e[count - 1] >> 63
+    local timesD = __builtin_wrappingAdd(s.u & signD, s.v & signE)
+    local timesE = __builtin_wrappingAdd(s.q & signD, s.r & signE)
+    local lowest = __builtin_wrappingAdd(__builtin_wrappingMul(s.u, d[0]), __builtin_wrappingMul(s.v, e[0]))
+    timesD = __builtin_wrappingSub(timesD, __builtin_wrappingAdd(__builtin_wrappingMul(inverse, lowest), timesD) & LOW)
+    lowest = __builtin_wrappingAdd(__builtin_wrappingMul(s.q, d[0]), __builtin_wrappingMul(s.r, e[0]))
+    timesE = __builtin_wrappingSub(timesE, __builtin_wrappingAdd(__builtin_wrappingMul(inverse, lowest), timesE) & LOW)
+    local lowD: u64 = 0
+    local highD: i64 = 0
+    local lowE: u64 = 0
+    local highE: i64 = 0
+    for i in 0..count {
+        local (d1, d2) = addProduct(lowD, highD, s.u, d[i])
+        local (d3, d4) = addProduct(d1, d2, s.v, e[i])
+        local (d5, d6) = addProduct(d3, d4, timesD, m[i])
+        local (e1, e2) = addProduct(lowE, highE, s.q, d[i])
+        local (e3, e4) = addProduct(e1, e2, s.r, e[i])
+        local (e5, e6) = addProduct(e3, e4, timesE, m[i])
+        if i > 0 {
+            d[i - 1] = d5 as i64 & LOW
+            e[i - 1] = e5 as i64 & LOW
+        }
+        local (d7, d8) = shiftLimb(d5, d6)
+        lowD = d7
+        highD = d8
+        local (e7, e8) = shiftLimb(e5, e6)
+        lowE = e7
+        highE = e8
+    }
+    d[count - 1] = lowD as i64
+    e[count - 1] = lowE as i64
+}
+
+/// d += m when d is negative.
+fn addWhereNegative(d: *i64, m: *i64, count: usize) {
+    local mask = d[count - 1] >> 63
+    local carry: i64 = 0
+    for i in 0..count {
+        carry += d[i] + (m[i] & mask)
+        d[i] = i + 1 < count ? carry & LOW : carry
+        carry >>= BITS
+    }
+}
+
+/// d = -d when the mask is all ones.
+fn negateWhere(d: *i64, mask: i64, count: usize) {
+    local carry: i64 = 0
+    for i in 0..count {
+        carry += (d[i] ^ mask) - mask
+        d[i] = i + 1 < count ? carry & LOW : carry
+        carry >>= BITS
+    }
+}

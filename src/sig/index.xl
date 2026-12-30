@@ -1,5 +1,6 @@
 // sig: signatures. RSA PKCS#1 v1.5 and PSS are RFC 8017 (https://www.rfc-editor.org/rfc/rfc8017);
-// ECDSA is FIPS 186-4 (https://csrc.nist.gov/pubs/fips/186-4/final).
+// ECDSA is FIPS 186-5 (https://csrc.nist.gov/pubs/fips/186-5/final).
+export { RsaKey, RsaPublicKey, RsaNumber, rsaKeyInit, rsaKeyInitPrimes, rsaKeyWipe, rsaPublicKeyInit } from "rsacore"
 export * from "rsa"
 export * from "ecdsa"
 export * from "ed25519"

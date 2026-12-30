@@ -1,177 +1,112 @@
-// sig/rsa: RSA signature verification with a public key (n, e): PKCS#1 v1.5 (RFC 8017 8.2) and PSS
-// (9.1.2, salt length = hash length as TLS 1.3 requires). Moduli up to 4096 bits. Verification is
-// the main job; `rsaSignPss` and `rsaSignPkcs1` sign for a TLS server, in a time that shows the size of the key and nothing of d.
-from "../bignum" import Mont, montInit, montTo, montFrom, montPow, montPowPublic, bnZero, bnFromBytes, bnToBytes, bnCmp
+// sig/rsa: RSA signatures (RFC 8017, https://www.rfc-editor.org/rfc/rfc8017): PKCS#1 v1.5 (section 8.2) and PSS (section 8.1, with a salt
+// as long as the hash, as TLS 1.3 requires). Moduli of 512 to 4096 bits. The functions that end in `With` take a key that `rsacore`
+// prepared once; a private key with its primes signs about four times as fast. Signing shows the size of the key in its time and
+// nothing of its secrets.
+from "rsacore" import RsaKey, RsaPublicKey, RSA_MAX_BYTES, rsaKeyInit, rsaKeyWipe, rsaPublicKeyInit, rsaPublicPower, rsaPrivatePower
+from "../bignum" import bnBits
 from "../hash/digest" import digest, digestLen
+from "../hash/digest" import DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512, DIGEST_SHA224, DIGEST_SHA512_224, DIGEST_SHA512_256
+from "../hash/digest" import DIGEST_SHA3_224, DIGEST_SHA3_256, DIGEST_SHA3_384, DIGEST_SHA3_512
 from "rsaenc" import mgf1
 
-define RSA_MAX_BYTES = 512
+/// Bytes of DigestInfo before the hash.
+define PREFIX = 19
 
-/// sig^e mod n into `out` (k bytes, k = modulus length without leading zeros). False when the key
-/// or signature is malformed.
-fn publicOp(n: *u8, nlen: usize, e: *u8, elen: usize, sig: *u8, slen: usize, out: *u8) -> usize {
-    local off: usize = 0
-    while off < nlen && n[off] == 0 { off = off + 1 }
-    local mod: *u8 = &n[off]
-    local k: usize = nlen - off
-    if k < 64 || k > RSA_MAX_BYTES || (mod[k - 1] & 1) == 0 { return 0 }
-    if slen != k || elen == 0 || elen > 8 { return 0 }
-    local limbs: usize = (k + 3) / 4
-    local m: [u32; 130] = [0; 130]
-    local s: [u32; 130] = [0; 130]
-    local ex: [u32; 130] = [0; 130]
-    if !bnFromBytes(&m[0], limbs, mod, k) { return 0 }
-    if !bnFromBytes(&s[0], limbs, sig, slen) { return 0 }
-    if bnCmp(&s[0], &m[0], limbs) >= 0 { return 0 }
-    bnZero(&ex[0], 130)
-    if !bnFromBytes(&ex[0], 2, e, elen) { return 0 }
-    local c: Mont = Mont { }
-    montInit(&c, &m[0], limbs)
-    local sm: [u32; 130] = [0; 130]
-    local rm: [u32; 130] = [0; 130]
-    montTo(&c, &sm[0], &s[0])
-    montPowPublic(&c, &rm[0], &sm[0], &ex[0], 2)
-    montFrom(&c, &rm[0], &rm[0])
-    bnToBytes(&rm[0], limbs, out, k)
-    return k
+/// The last byte of the object identifier 2.16.840.1.101.3.4.2.x of a hash
+/// (https://csrc.nist.gov/projects/computer-security-objects-register/algorithm-registration), 0 for a hash that is not there.
+fn hashNumber(alg: i32) -> u8 {
+    if alg == DIGEST_SHA256 { return 1 }
+    if alg == DIGEST_SHA384 { return 2 }
+    if alg == DIGEST_SHA512 { return 3 }
+    if alg == DIGEST_SHA224 { return 4 }
+    if alg == DIGEST_SHA512_224 { return 5 }
+    if alg == DIGEST_SHA512_256 { return 6 }
+    if alg == DIGEST_SHA3_224 { return 7 }
+    if alg == DIGEST_SHA3_256 { return 8 }
+    if alg == DIGEST_SHA3_384 { return 9 }
+    if alg == DIGEST_SHA3_512 { return 10 }
+    return 0
 }
 
-fn prefixFor(alg: i32, out: *u8) -> usize {
-    // DigestInfo DER prefixes for SHA-256/384/512.
-    local p: [u8; 19] = [0; 19]
-    p[0] = 0x30
-    p[2] = 0x30
-    p[3] = 0x0d
-    p[4] = 0x06
-    p[5] = 0x09
-    p[6] = 0x60
-    p[7] = 0x86
-    p[8] = 0x48
-    p[9] = 0x01
-    p[10] = 0x65
-    p[11] = 0x03
-    p[12] = 0x04
-    p[13] = 0x02
-    p[15] = 0x05
-    p[16] = 0x00
-    p[17] = 0x04
-    if alg == 1 {
-        p[1] = 0x31
-        p[14] = 0x01
-        p[18] = 0x20
-    } else if alg == 2 {
-        p[1] = 0x41
-        p[14] = 0x02
-        p[18] = 0x30
-    } else {
-        p[1] = 0x51
-        p[14] = 0x03
-        p[18] = 0x40
-    }
-    local i: usize = 0
-    while i < 19 {
-        out[i] = p[i]
-        i = i + 1
-    }
-    return 19
+/// EMSA-PKCS1-v1_5 (RFC 8017 section 9.2): 0x00 || 0x01 || 0xff... || 0x00 || DigestInfo(alg, hash) in `size` bytes. False when `alg` has
+/// no identifier, `hlen` is not its length or the modulus is too short.
+fn encodePkcs1(out: *u8, size: usize, alg: i32, hash: *u8, hlen: usize) -> bool {
+    local number = hashNumber(alg)
+    if number == 0 || digestLen(alg) != hlen || size < PREFIX + hlen + 11 { return false }
+    // SEQUENCE { SEQUENCE { OID, NULL }, OCTET STRING }
+    local prefix: [u8; PREFIX] = [0x30, 0x11, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0, 0x05, 0x00, 0x04, 0]
+    prefix[1] += hlen as u8
+    prefix[14] = number
+    prefix[18] = hlen as u8
+    local at = size - PREFIX - hlen
+    out[0] = 0
+    out[1] = 1
+    for i in 2..at - 1 { out[i] = 0xff }
+    out[at - 1] = 0
+    for i in 0..PREFIX as usize { out[at + i] = prefix[i] }
+    for i in 0..hlen { out[at + PREFIX + i] = hash[i] }
+    return true
 }
 
-/// PKCS#1 v1.5: `hash[0..hlen]` is the digest of the signed data, computed with `alg` (DIGEST_*).
+/// Verifies a PKCS#1 v1.5 signature; `hash[0..hlen]` is the digest of the signed data, computed with `alg` (DIGEST_*).
 export fn rsaVerifyPkcs1(n: *u8, nlen: usize, e: *u8, elen: usize, sig: *u8, slen: usize, alg: i32, hash: *u8, hlen: usize) -> bool {
-    if digestLen(alg) != hlen { return false }
-    local em: [u8; 512] = [0; 512]
-    local k: usize = publicOp(n, nlen, e, elen, sig, slen, &em[0])
-    if k == 0 { return false }
-    local pre: [u8; 19] = [0; 19]
-    local pl: usize = prefixFor(alg, &pre[0])
-    local tlen: usize = pl + hlen
-    if k < tlen + 11 { return false }
-    if em[0] != 0 || em[1] != 1 { return false }
-    local i: usize = 2
-    while i < k - tlen - 1 {
-        if em[i] != 0xff { return false }
-        i = i + 1
-    }
-    if em[k - tlen - 1] != 0 { return false }
-    local j: usize = 0
-    while j < pl {
-        if em[k - tlen + j] != pre[j] { return false }
-        j = j + 1
-    }
-    j = 0
-    local diff: u8 = 0
-    while j < hlen {
-        diff = diff | (em[k - hlen + j] ^ hash[j])
-        j = j + 1
-    }
-    return diff == 0
+    local key: RsaPublicKey = RsaPublicKey { }
+    return elen <= 8 && rsaPublicKeyInit(&key, n, nlen, e, elen) && rsaVerifyPkcs1With(&key, sig, slen, alg, hash, hlen)
 }
 
-/// RSASSA-PSS with MGF1 of the same hash and salt length = hash length; `hash` is the digest of the
+export fn rsaVerifyPkcs1With(key: *RsaPublicKey, sig: *u8, slen: usize, alg: i32, hash: *u8, hlen: usize) -> bool {
+    local want: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    local em: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    if slen != key.size || !encodePkcs1(&want[0], slen, alg, hash, hlen) || !rsaPublicPower(key, sig, &em[0]) { return false }
+    for i in 0..slen { if em[i] != want[i] { return false } }
+    return true
+}
+
+/// Verifies an RSASSA-PSS signature with MGF1 of the same hash and a salt as long as the hash; `hash` is the digest of the
 /// signed data computed with `alg`.
 export fn rsaVerifyPss(n: *u8, nlen: usize, e: *u8, elen: usize, sig: *u8, slen: usize, alg: i32, hash: *u8, hlen: usize) -> bool {
-    if digestLen(alg) != hlen { return false }
-    local em: [u8; 512] = [0; 512]
-    local k: usize = publicOp(n, nlen, e, elen, sig, slen, &em[0])
-    if k == 0 { return false }
-    // modBits from the top byte of the modulus
-    local off: usize = 0
-    while n[off] == 0 { off = off + 1 }
-    local top: u8 = n[off]
-    local topBits: usize = 8
-    while topBits > 0 && ((top >> ((topBits - 1) as u8)) & 1) == 0 { topBits = topBits - 1 }
-    local modBits: usize = (k - 1) * 8 + topBits
-    local emBits: usize = modBits - 1
-    local emLen: usize = (emBits + 7) / 8
-    local lead: usize = k - emLen
-    local i: usize = 0
-    while i < lead {
-        if em[i] != 0 { return false }
-        i = i + 1
+    local key: RsaPublicKey = RsaPublicKey { }
+    return elen <= 8 && rsaPublicKeyInit(&key, n, nlen, e, elen) && rsaVerifyPssWith(&key, sig, slen, alg, hash, hlen)
+}
+
+/// The encoded message of PSS has one bit less than the modulus: its length in bytes, and the mask of the bits used in its first byte.
+fn pssShape(key: *RsaPublicKey) -> (usize, u8) {
+    local bits = bnBits(&key.modulus.m[0], key.limbs) - 1
+    local len = (bits + 7) / 8
+    return (len, 0xff >> (8 * len - bits) as u8)
+}
+
+export fn rsaVerifyPssWith(key: *RsaPublicKey, sig: *u8, slen: usize, alg: i32, hash: *u8, hlen: usize) -> bool {
+    if hlen == 0 || digestLen(alg) != hlen || slen != key.size { return false }
+    local em: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    if !rsaPublicPower(key, sig, &em[0]) { return false }
+    local (len, used) = pssShape(key)
+    if len < hlen * 2 + 2 || (len < slen && em[0] != 0) { return false }
+    local ep = &em[slen - len]
+    if ep[len - 1] != 0xbc || (ep[0] & ~used) != 0 { return false }
+    // DB = 0... || 0x01 || salt under its mask, then H
+    local dbLen = len - hlen - 1
+    local db: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    mgf1(alg, &ep[dbLen], hlen, &db[0], dbLen)
+    for i in 0..dbLen { db[i] ^= ep[i] }
+    db[0] &= used
+    local ones = dbLen - hlen - 1
+    for i in 0..ones { if db[i] != 0 { return false } }
+    if db[ones] != 1 { return false }
+    local h: [u8; 64] = [0; 64]
+    pssHash(alg, hash, &db[ones + 1], hlen, &h[0])
+    for i in 0..hlen { if h[i] != ep[dbLen + i] { return false } }
+    return true
+}
+
+/// H = Hash(8 zero bytes || mHash || salt)
+fn pssHash(alg: i32, hash: *u8, salt: *u8, hlen: usize, out: *u8) {
+    local text: [u8; 8 + 64 + 64] = [0; 8 + 64 + 64]
+    for i in 0..hlen {
+        text[8 + i] = hash[i]
+        text[8 + hlen + i] = salt[i]
     }
-    local ep: *u8 = &em[lead]
-    if emLen < hlen * 2 + 2 || ep[emLen - 1] != 0xbc { return false }
-    local dbLen: usize = emLen - hlen - 1
-    local unused: usize = 8 * emLen - emBits
-    if unused > 0 && (ep[0] >> ((8 - unused) as u8)) != 0 { return false }
-    local mask: [u8; 512] = [0; 512]
-    mgf1(alg, &ep[dbLen], hlen, &mask[0], dbLen)
-    local db: [u8; 512] = [0; 512]
-    i = 0
-    while i < dbLen {
-        db[i] = ep[i] ^ mask[i]
-        i = i + 1
-    }
-    if unused > 0 { db[0] = db[0] & (0xff >> (unused as u8)) }
-    local ps: usize = dbLen - hlen - 1
-    i = 0
-    while i < ps {
-        if db[i] != 0 { return false }
-        i = i + 1
-    }
-    if db[ps] != 1 { return false }
-    // H' = Hash(8 zero bytes || mHash || salt)
-    local mp: [u8; 8 + 64 + 64] = [0; 8 + 64 + 64]
-    i = 0
-    while i < 8 {
-        mp[i] = 0
-        i = i + 1
-    }
-    i = 0
-    while i < hlen {
-        mp[8 + i] = hash[i]
-        mp[8 + hlen + i] = db[ps + 1 + i]
-        i = i + 1
-    }
-    local hh: [u8; 64] = [0; 64]
-    digest(alg, &mp[0], 8 + hlen * 2, &hh[0])
-    local diff: u8 = 0
-    i = 0
-    while i < hlen {
-        diff = diff | (hh[i] ^ ep[dbLen + i])
-        i = i + 1
-    }
-    return diff == 0
+    digest(alg, &text[0], 8 + hlen * 2, out)
 }
 
 /// RSASSA-PSS signing (RFC 8017 9.1.1) with the private exponent `d`: MGF1 of the same hash, salt
@@ -179,128 +114,45 @@ export fn rsaVerifyPss(n: *u8, nlen: usize, e: *u8, elen: usize, sig: *u8, slen:
 /// of the signed data computed with `alg`. Writes the signature (k bytes, the modulus length) to
 /// `out` and returns k; 0 when the key is malformed. Constant time in `d`.
 export fn rsaSignPss(n: *u8, nlen: usize, d: *u8, dlen: usize, alg: i32, hash: *u8, hlen: usize, salt: *u8, out: *u8) -> usize {
-    if digestLen(alg) != hlen || hlen > 64 { return 0 }
-    local off: usize = 0
-    while off < nlen && n[off] == 0 { off = off + 1 }
-    local mod: *u8 = &n[off]
-    local k: usize = nlen - off
-    if k < 64 || k > RSA_MAX_BYTES || (mod[k - 1] & 1) == 0 { return 0 }
-    if dlen == 0 || dlen > k { return 0 }
-    local top: u8 = mod[0]
-    local topBits: usize = 8
-    while topBits > 0 && ((top >> ((topBits - 1) as u8)) & 1) == 0 { topBits = topBits - 1 }
-    local modBits: usize = (k - 1) * 8 + topBits
-    local emBits: usize = modBits - 1
-    local emLen: usize = (emBits + 7) / 8
-    if emLen < hlen * 2 + 2 { return 0 }
-    local dbLen: usize = emLen - hlen - 1
-
-    // H = Hash(8 zero bytes || mHash || salt)
-    local mp: [u8; 8 + 64 + 64] = [0; 8 + 64 + 64]
-    local i: usize = 0
-    while i < 8 {
-        mp[i] = 0
-        i = i + 1
-    }
-    i = 0
-    while i < hlen {
-        mp[8 + i] = hash[i]
-        mp[8 + hlen + i] = salt[i]
-        i = i + 1
-    }
-    local hh: [u8; 64] = [0; 64]
-    digest(alg, &mp[0], 8 + hlen * 2, &hh[0])
-
-    // DB = PS || 0x01 || salt, masked with MGF1(H)
-    local db: [u8; 512] = [0; 512]
-    local ps: usize = dbLen - hlen - 1
-    i = 0
-    while i < ps {
-        db[i] = 0
-        i = i + 1
-    }
-    db[ps] = 1
-    i = 0
-    while i < hlen {
-        db[ps + 1 + i] = salt[i]
-        i = i + 1
-    }
-    local mask: [u8; 512] = [0; 512]
-    mgf1(alg, &hh[0], hlen, &mask[0], dbLen)
-    i = 0
-    while i < dbLen {
-        db[i] = db[i] ^ mask[i]
-        i = i + 1
-    }
-    local unused: usize = 8 * emLen - emBits
-    if unused > 0 { db[0] = db[0] & (0xff >> (unused as u8)) }
-
-    // EM = maskedDB || H || 0xbc, right-aligned in k bytes
-    local em: [u8; 512] = [0; 512]
-    local lead: usize = k - emLen
-    i = 0
-    while i < lead {
-        em[i] = 0
-        i = i + 1
-    }
-    i = 0
-    while i < dbLen {
-        em[lead + i] = db[i]
-        i = i + 1
-    }
-    i = 0
-    while i < hlen {
-        em[lead + dbLen + i] = hh[i]
-        i = i + 1
-    }
-    em[k - 1] = 0xbc
-    return privateOp(mod, k, d, dlen, &em[0], out)
+    local key: RsaKey = RsaKey { }
+    local size: usize = 0
+    if rsaKeyInit(&key, n, nlen, nil, 0, d, dlen) { size = rsaSignPssWith(&key, alg, hash, hlen, salt, out) } // ct: public
+    rsaKeyWipe(&key)
+    return size
 }
 
-/// RSASSA-PKCS1-v1_5 signing (RFC 8017 section 8.2.1, EMSA-PKCS1-v1_5 of section 9.2):
-/// EM = 0x00 || 0x01 || PS (0xff..., at least 8) || 0x00 || DigestInfo(alg, hash). TLS 1.2 servers sign
-/// ServerKeyExchange with it (rsa_pkcs1_sha256/384/512, RFC 5246 section 7.4.3). Same key checks, output and timing
-/// note as `rsaSignPss`.
+/// `rsaSignPss` with a prepared key. 0 also when the result fails the check of `rsaPrivatePower`.
+export fn rsaSignPssWith(key: *RsaKey, alg: i32, hash: *u8, hlen: usize, salt: *u8, out: *u8) -> usize {
+    local size = key.open.size
+    local (len, used) = pssShape(&key.open)
+    if hlen == 0 || digestLen(alg) != hlen || len < hlen * 2 + 2 { return 0 }
+    // EM = maskedDB || H || 0xbc, right-aligned, with DB = 0... || 0x01 || salt
+    local em: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    local ep = &em[size - len]
+    local dbLen = len - hlen - 1
+    pssHash(alg, hash, salt, hlen, &ep[dbLen])
+    mgf1(alg, &ep[dbLen], hlen, ep, dbLen)
+    local ones = dbLen - hlen - 1
+    ep[ones] ^= 1
+    for i in 0..hlen { ep[ones + 1 + i] ^= salt[i] }
+    ep[0] &= used
+    ep[len - 1] = 0xbc
+    return rsaPrivatePower(key, &em[0], out) ? size : 0 // ct: public
+}
+
+/// RSASSA-PKCS1-v1_5 signing (RFC 8017 section 8.2.1). TLS 1.2 servers sign ServerKeyExchange with it
+/// (rsa_pkcs1_sha256/384/512, RFC 5246 section 7.4.3). Same key checks, output and timing note as `rsaSignPss`.
 export fn rsaSignPkcs1(n: *u8, nlen: usize, d: *u8, dlen: usize, alg: i32, hash: *u8, hlen: usize, out: *u8) -> usize {
-    if digestLen(alg) != hlen || hlen > 64 { return 0 }
-    local off: usize = 0
-    while off < nlen && n[off] == 0 { off++ }
-    local mod: *u8 = &n[off]
-    local k: usize = nlen - off
-    if k < 64 || k > RSA_MAX_BYTES || (mod[k - 1] & 1) == 0 || dlen == 0 || dlen > k { return 0 }
-    local pre: [u8; 19] = [0; 19]
-    local pl = prefixFor(alg, &pre[0])
-    local tlen = pl + hlen
-    if k < tlen + 11 { return 0 }
-    local em: [u8; 512] = [0; 512]
-    em[0] = 0
-    em[1] = 1
-    for i in 2..k - tlen - 1 { em[i] = 0xff }
-    em[k - tlen - 1] = 0
-    for i in 0..pl { em[k - tlen + i] = pre[i] }
-    for i in 0..hlen { em[k - hlen + i] = hash[i] }
-    return privateOp(mod, k, d, dlen, &em[0], out)
+    local key: RsaKey = RsaKey { }
+    local size: usize = 0
+    if rsaKeyInit(&key, n, nlen, nil, 0, d, dlen) { size = rsaSignPkcs1With(&key, alg, hash, hlen, out) } // ct: public
+    rsaKeyWipe(&key)
+    return size
 }
 
-/// s = em^d mod n for the k-byte modulus `mod` (no leading zeros), written as k bytes to `out`; returns k, or 0 when
-/// em >= n or a value does not parse.
-fn privateOp(mod: *u8, k: usize, d: *u8, dlen: usize, em: *u8, out: *u8) -> usize {
-    local limbs: usize = (k + 3) / 4
-    local m: [u32; 130] = [0; 130]
-    local x: [u32; 130] = [0; 130]
-    local ex: [u32; 130] = [0; 130]
-    if !bnFromBytes(&m[0], limbs, mod, k) { return 0 }
-    if !bnFromBytes(&x[0], limbs, em, k) { return 0 }
-    if bnCmp(&x[0], &m[0], limbs) >= 0 { return 0 }
-    bnZero(&ex[0], 130)
-    if !bnFromBytes(&ex[0], limbs, d, dlen) { return 0 }
-    local c: Mont = Mont { }
-    montInit(&c, &m[0], limbs)
-    local xm: [u32; 130] = [0; 130]
-    local rm: [u32; 130] = [0; 130]
-    montTo(&c, &xm[0], &x[0])
-    montPow(&c, &rm[0], &xm[0], &ex[0], limbs)
-    montFrom(&c, &rm[0], &rm[0])
-    bnToBytes(&rm[0], limbs, out, k)
-    return k
+/// `rsaSignPkcs1` with a prepared key. 0 also when the result fails the check of `rsaPrivatePower`.
+export fn rsaSignPkcs1With(key: *RsaKey, alg: i32, hash: *u8, hlen: usize, out: *u8) -> usize {
+    local em: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    if !encodePkcs1(&em[0], key.open.size, alg, hash, hlen) { return 0 }
+    return rsaPrivatePower(key, &em[0], out) ? key.open.size : 0 // ct: public
 }

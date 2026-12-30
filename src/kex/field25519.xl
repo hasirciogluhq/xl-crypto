@@ -1,133 +1,178 @@
-// kex/field25519: numbers modulo p = 2^255 - 19 (RFC 7748 section 4.1, https://www.rfc-editor.org/rfc/rfc7748#section-4.1),
-// for code that must not show its secrets in its time: the same operations run whatever the values are, with no branch and no index
-// taken from one.
+// kex/field25519: numbers modulo p = 2^255 - 19 (RFC 7748 section 4.1, https://www.rfc-editor.org/rfc/rfc7748#section-4.1), for X25519 and
+// Ed25519. The time never shows a number: no branch and no index is taken from one.
 //
-// A number is ten signed limbs of 26 and 25 bits in turn, so limb i weighs 2^ceil(25.5 i): ten 64-bit sums hold a product without a
-// carry on the way, on 32-bit and 64-bit processors alike. The form is that of the "ref10" implementation of Curve25519
-// (Bernstein, https://cr.yp.to/ecdh/curve25519-20060209.pdf).
-//
-// Bounds. `mul`, `square` and `fromBytes` give limbs of at most 26 (even) and 25 (odd) bits, limb 1 one more than that. `add` and `sub`
-// carry nothing and add one bit. Factors of `mul` may have been through one `add` or `sub`, not two: then the largest sum is
-// below 2^62.
+// A number is any four limbs of 64 bits, so a value has two or three forms; `fieldToBytes` picks the one below p. Every
+// operation takes and gives any form, and its result may be one of its operands.
+from "../field/limbs" import addCarry, subBorrow, choose, maskOf, product25519, square25519, sum25519, difference25519
+from "std/testing/assert" import assert
 
 export struct Field25519 {
-    limb: [i64; 10]
+    limb: [u64; 4]
 }
 
-/// Carries every limb into the next one; what leaves the top is worth 19 at the bottom.
-fn carry(h: *Field25519) {
-    for i in 0 as usize..9 {
-        local bits: i64 = 26 - (i & 1) as i64
-        local over = h.limb[i] >> bits                          // rounds down for a negative limb too, so what stays is not negative
-        h.limb[i] -= over << bits
-        h.limb[i + 1] += over
-    }
-    local over = h.limb[9] >> 25
-    h.limb[9] -= over << 25
-    h.limb[0] += over * 19
-    over = h.limb[0] >> 26
-    h.limb[0] -= over << 26
-    h.limb[1] += over
-}
-
-export fn fieldSmall(out: *Field25519, v: i64) {
-    for i in 0 as usize..10 { out.limb[i] = 0 }
+export fn fieldSmall(out: *Field25519, v: u64) {
     out.limb[0] = v
+    for i in 1..4 as usize { out.limb[i] = 0 }
 }
 
-export fn fieldAdd(out: *Field25519, a: *Field25519, b: *Field25519) {
-    for i in 0 as usize..10 { out.limb[i] = a.limb[i] + b.limb[i] }
+@inline export fn fieldAdd(out: *Field25519, a: *Field25519, b: *Field25519) { sum25519(&out.limb[0], &a.limb[0], &b.limb[0]) }
+
+@inline export fn fieldSub(out: *Field25519, a: *Field25519, b: *Field25519) { difference25519(&out.limb[0], &a.limb[0], &b.limb[0]) }
+
+@inline export fn fieldMul(out: *Field25519, a: *Field25519, b: *Field25519) { product25519(&out.limb[0], &a.limb[0], &b.limb[0]) }
+
+@inline export fn fieldSquare(out: *Field25519, a: *Field25519) { square25519(&out.limb[0], &a.limb[0]) }
+
+/// out = a^(2^times), for `times` of at least 1.
+fn squareTimes(out: *Field25519, a: *Field25519, times: i32) {
+    fieldSquare(out, a)
+    for _ in 1..times { fieldSquare(out, out) }
 }
 
-export fn fieldSub(out: *Field25519, a: *Field25519, b: *Field25519) {
-    for i in 0 as usize..10 { out.limb[i] = a.limb[i] - b.limb[i] }
+/// out = a^(2^250 - 1) and a11 = a^11, which both exponents below are made of. Each step doubles the ones of the exponent.
+fn power250(out: *Field25519, a11: *Field25519, a: *Field25519) {
+    local t: Field25519 = Field25519 { }
+    local ones5: Field25519 = Field25519 { }
+    local ones10: Field25519 = Field25519 { }
+    local ones50: Field25519 = Field25519 { }
+    local a9: Field25519 = Field25519 { }
+    local a2: Field25519 = Field25519 { }
+    fieldSquare(&a2, a)
+    squareTimes(&t, &a2, 2)
+    fieldMul(&a9, &t, a)
+    fieldMul(a11, &a9, &a2)
+    fieldSquare(&t, a11)
+    fieldMul(&ones5, &t, &a9)                                   // 22 + 9 = 31
+    squareTimes(&t, &ones5, 5)
+    fieldMul(&ones10, &t, &ones5)
+    squareTimes(&t, &ones10, 10)
+    local ones20: Field25519 = Field25519 { }
+    fieldMul(&ones20, &t, &ones10)
+    squareTimes(&t, &ones20, 20)
+    fieldMul(&t, &t, &ones20)
+    squareTimes(&t, &t, 10)
+    fieldMul(&ones50, &t, &ones10)
+    squareTimes(&t, &ones50, 50)
+    local ones100: Field25519 = Field25519 { }
+    fieldMul(&ones100, &t, &ones50)
+    squareTimes(&t, &ones100, 100)
+    fieldMul(&t, &t, &ones100)
+    squareTimes(&t, &t, 50)
+    fieldMul(out, &t, &ones50)
 }
 
-/// out = a * b; `out` may be one of them. The product of two odd limbs weighs one bit more than the limb it goes to, and what is above
-/// limb 9 comes back 19 times.
-export fn fieldMul(out: *Field25519, a: *Field25519, b: *Field25519) {
-    local h: Field25519 = Field25519 { }
-    local twice: [i64; 10] = [0; 10]                            // 2 b for the odd limbs of b
-    for j in 0 as usize..10 { twice[j] = b.limb[j] << (j & 1) as i64 }
-    for i in 0 as usize..10 {
-        local x = a.limb[i]
-        local x19 = x * 19
-        local f: *i64 = (i & 1) == 1 ? &twice[0] : &b.limb[0]
-        for j in 0 as usize..10 - i { h.limb[i + j] += x * f[j] }
-        for j in 10 - i..10 { h.limb[i + j - 10] += x19 * f[j] }
-    }
-    carry(&h)
-    *out = h
-}
-
-export fn fieldSquare(out: *Field25519, a: *Field25519) { fieldMul(out, a, a) }
-
-/// out = 1 / a, and 0 for 0: a^(p - 2). The exponent, 2^255 - 21, is all ones but for bits 2 and 4, and public.
+/// out = 1 / a, and 0 for 0: a^(p - 2), with p - 2 = 2^255 - 21 = 32 (2^250 - 1) + 11.
 export fn fieldInvert(out: *Field25519, a: *Field25519) {
+    local t: Field25519 = Field25519 { }
+    local a11: Field25519 = Field25519 { }
+    power250(&t, &a11, a)
+    squareTimes(&t, &t, 5)
+    fieldMul(out, &t, &a11)
+}
+
+/// out = a^((p - 5) / 8), with (p - 5) / 8 = 2^252 - 3 = 4 (2^250 - 1) + 1: the hard part of a square root.
+export fn fieldPowerForRoot(out: *Field25519, a: *Field25519) {
+    local t: Field25519 = Field25519 { }
+    local a11: Field25519 = Field25519 { }
     local base = *a
-    local r: Field25519 = Field25519 { }
-    fieldSmall(&r, 1)
-    local i = 254
-    while i >= 0 {
-        fieldSquare(&r, &r)
-        if i != 2 && i != 4 { fieldMul(&r, &r, &base) }
-        i--
-    }
-    *out = r
+    power250(&t, &a11, a)
+    squareTimes(&t, &t, 2)
+    fieldMul(out, &t, &base)
 }
 
 /// Exchanges `a` and `b` when `swap` is 1, and does the same work when it is 0.
-export fn fieldSwap(swap: u32, a: *Field25519, b: *Field25519) {
-    local mask = 0 as i64 - (swap as i64)
-    for i in 0 as usize..10 {
+export fn fieldSwap(swap: u64, a: *Field25519, b: *Field25519) {
+    local mask = maskOf(swap)
+    for i in 0..4 as usize {
         local t = mask & (a.limb[i] ^ b.limb[i])
         a.limb[i] ^= t
         b.limb[i] ^= t
     }
 }
 
+/// a = -a when `bit` is 1.
+export fn fieldNegate(a: *Field25519, bit: u64) {
+    local zero: Field25519 = Field25519 { }
+    local mask = maskOf(bit)
+    fieldSub(&zero, &zero, a)
+    for i in 0..4 as usize { a.limb[i] = choose(mask, zero.limb[i], a.limb[i]) }
+}
+
 /// Reads 32 little-endian bytes. The top bit is ignored and a value of p or more is taken modulo p (RFC 7748 section 5).
 export fn fieldFromBytes(out: *Field25519, b: *u8) {
-    local at: usize = 0                                         // the bit where the limb starts
-    for i in 0 as usize..10 {
-        local bits = 26 - (i & 1)
-        local word: u64 = 0
-        for k in 0 as usize..5 {
-            if at / 8 + k < 32 { word |= (b[at / 8 + k] as u64) << (8 * k) as u64 }
-        }
-        out.limb[i] = ((word >> (at % 8) as u64) & ((1 << bits as u64) - 1)) as i64
-        at += bits
+    for i in 0..4 as usize {
+        local limb: u64 = 0
+        for k in 0..8 as usize { limb |= (b[8 * i + k] as u64) << (8 * k) as u64 }
+        out.limb[i] = limb
     }
+    out.limb[3] &= 0x7fffffffffffffff
 }
 
 /// Writes the value below p as 32 little-endian bytes (RFC 7748 section 5).
 export fn fieldToBytes(out: *u8, a: *Field25519) {
-    local h = *a
-    carry(&h)
-    carry(&h)                                                   // now 0 <= h < 2^255 + a little
-    // h + 19 reaches 2^255 exactly when h is p or more. Then taking p away is adding 19 and dropping bit 255.
-    local over: i64 = 19
-    for i in 0 as usize..10 { over = (h.limb[i] + over) >> (26 - (i & 1)) as i64 }
-    h.limb[0] += 19 * over
-    for i in 0 as usize..9 {
-        local bits: i64 = 26 - (i & 1) as i64
-        local up = h.limb[i] >> bits
-        h.limb[i] -= up << bits
-        h.limb[i + 1] += up
-    }
-    h.limb[9] &= (1 << 25) - 1
-    local word: u64 = 0
-    local have: u64 = 0
-    local at: usize = 0
-    for i in 0 as usize..10 {
-        word |= (h.limb[i] as u64) << have
-        have += (26 - (i & 1)) as u64
-        while have >= 8 {
-            out[at] = (word & 0xff) as u8
-            at++
-            word >>= 8
-            have -= 8
-        }
-    }
-    out[31] = word as u8                                        // the last 7 bits
+    local h = canonical(*a)
+    for i in 0..32 as usize { out[i] = (h.limb[i / 8] >> (i % 8 * 8) as u64) as u8 }
 }
+
+/// The form of a number that is below p.
+fn canonical(a: Field25519) -> Field25519 {
+    local h = a
+    // Bit 255 counts 19. What comes out is below 2^255 + 19.
+    local carry = 19 * (h.limb[3] >> 63)
+    h.limb[3] &= 0x7fffffffffffffff
+    for i in 0..4 as usize {
+        local (s, over) = addCarry(h.limb[i], carry, 0)
+        h.limb[i] = s
+        carry = over
+    }
+    // h + 19 reaches 2^255 exactly when h is p or more. Then taking p away is adding 19 and dropping bit 255.
+    local more = h
+    carry = 19
+    for i in 0..4 as usize {
+        local (s, over) = addCarry(h.limb[i], carry, 0)
+        more.limb[i] = s
+        carry = over
+    }
+    local mask = maskOf(more.limb[3] >> 63)
+    more.limb[3] &= 0x7fffffffffffffff
+    for i in 0..4 as usize { h.limb[i] = choose(mask, more.limb[i], h.limb[i]) }
+    return h
+}
+
+/// The canonical form is below p, and p, taken away 0, 1 or 2 times, is all that lies between it and the number.
+@proof fn canonicalIsBelowThePrime() {
+    local a: Field25519 = Field25519 { limb: [__builtin_any<u64>(), __builtin_any<u64>(), __builtin_any<u64>(), __builtin_any<u64>()] }
+    local h = canonical(a)
+    local ones = h.limb[1] & h.limb[2] & (h.limb[3] | 0x8000000000000000)
+    assert!(h.limb[3] >> 63 == 0 && !(ones == 0xffffffffffffffff && h.limb[0] >= 0xffffffffffffffed))
+    // One of h, h + p and h + 2p is a: h + k p is h - 19 k + k 2^255.
+    local found = false
+    for k in 0..3 as u64 {
+        local borrow = 19 * k
+        local same = true
+        for i in 0..4 as usize {
+            local (d, below) = subBorrow(h.limb[i], borrow, 0)
+            borrow = below
+            if i == 3 { d = __builtin_wrappingAdd(d, k << 63) }
+            if d != a.limb[i] { same = false }
+        }
+        if same { found = true }
+    }
+    assert!(found)
+}
+
+/// Whether two numbers are the same modulo p. For public ones.
+export fn fieldEqual(a: *Field25519, b: *Field25519) -> bool {
+    local d: Field25519 = Field25519 { }
+    fieldSub(&d, a, b)
+    return fieldIsZero(&d)
+}
+
+/// Whether a public number is 0 modulo p.
+export fn fieldIsZero(a: *Field25519) -> bool {
+    local h = canonical(*a)
+    return (h.limb[0] | h.limb[1] | h.limb[2] | h.limb[3]) == 0
+}
+
+/// The lowest bit of the value below p, which is the sign of RFC 8032.
+export fn fieldIsOdd(a: *Field25519) -> u64 { return canonical(*a).limb[0] & 1 }

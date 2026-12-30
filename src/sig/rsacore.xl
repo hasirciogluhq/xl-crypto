@@ -1,0 +1,193 @@
+// sig/rsacore: RSA keys ready for use, and the powers that all of RSA is made of (RFC 8017 section 5,
+// https://www.rfc-editor.org/rfc/rfc8017#section-5). Moduli of 512 to 4096 bits; numbers are big-endian bytes, and leading zero bytes of
+// a key are fine.
+//
+// The time of a private power shows the sizes of the numbers of the key and nothing else. With the primes, the power is taken modulo
+// each of them and put together (section 5.1.2, step 2b), about four times as fast. A fault in one half would give both primes away
+// (Boneh, DeMillo, Lipton, https://crypto.stanford.edu/~dabo/pubs/papers/faults.ps), so the result has to give the input back under the
+// public exponent before it leaves this file.
+from "../bignum" import Mont, montInit, montMul, montTo, montFrom, montPow, montPowPublic, montMod, modSub
+from "../bignum" import bnAdd, bnWipe, bnBelow, bnEqual, bnIsZero, bnFromBytes, bnToBytes
+from "../field/limbs" import product, MAX_LIMBS
+from "../ct" import secureZero
+
+/// The longest modulus in bytes.
+export define RSA_MAX_BYTES = 512
+
+/// A public key, made once for any number of signatures.
+export struct RsaPublicKey {
+    size: usize                                                 // bytes of the modulus, without leading zeros
+    limbs: usize                                                // of an input or a result
+    eLimbs: usize
+    e: [u64; MAX_LIMBS]
+    modulus: Mont
+}
+
+/// A private key, made once for any number of signatures. `rsaKeyWipe` clears it.
+export struct RsaKey {
+    open: RsaPublicKey                                          // without an exponent when `eLimbs` is 0
+    hasPrimes: bool
+    d: [u64; MAX_LIMBS]                                         // when there are no primes
+    dP: [u64; MAX_LIMBS]
+    dQ: [u64; MAX_LIMBS]
+    qInverse: [u64; MAX_LIMBS]                                  // in Montgomery form modulo p
+    p: Mont
+    q: Mont
+}
+
+/// The number of limbs for `bytes` bytes: a multiple of eight, for which field/limbs is fastest.
+fn limbsFor(bytes: usize) -> usize { return (bytes + 63) / 64 * 8 }
+
+/// Zero bytes at the front of a public number.
+fn leadingZeros(bytes: *u8, len: usize) -> usize {
+    local off: usize = 0
+    while off < len && bytes[off] == 0 { off++ }
+    return off
+}
+
+/// Reads the modulus alone. False when it is even or has a size that is not supported.
+fn modulusInit(key: *RsaPublicKey, n: *u8, nlen: usize) -> bool {
+    local off = leadingZeros(n, nlen)
+    key.size = nlen - off
+    if key.size < 64 || key.size > RSA_MAX_BYTES || (n[nlen - 1] & 1) == 0 { return false }
+    key.limbs = limbsFor(key.size)
+    key.eLimbs = 0
+    local m: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    bnFromBytes(&m[0], key.limbs, &n[off], key.size)
+    montInit(&key.modulus, &m[0], key.limbs)
+    return true
+}
+
+/// Prepares the public key (n, e). False when it is malformed.
+export fn rsaPublicKeyInit(key: *RsaPublicKey, n: *u8, nlen: usize, e: *u8, elen: usize) -> bool {
+    if !modulusInit(key, n, nlen) { return false }
+    local off = leadingZeros(e, elen)
+    if off == elen || elen - off > RSA_MAX_BYTES { return false }
+    key.eLimbs = (elen - off + 7) / 8
+    return bnFromBytes(&key.e[0], key.eLimbs, &e[off], elen - off)
+}
+
+/// Prepares a private key from the modulus and the private exponent. With the public exponent (`e` may be nil) every result is checked.
+export fn rsaKeyInit(key: *RsaKey, n: *u8, nlen: usize, e: *u8, elen: usize, d: *u8, dlen: usize) -> bool {
+    key.hasPrimes = false
+    if e == nil {
+        if !modulusInit(&key.open, n, nlen) { return false }
+    } else if !rsaPublicKeyInit(&key.open, n, nlen, e, elen) {
+        return false
+    }
+    return dlen > 0 && dlen <= RSA_MAX_BYTES && bnFromBytes(&key.d[0], key.open.limbs, d, dlen) // ct: public
+}
+
+/// A big-endian number of a key.
+export struct RsaNumber {
+    bytes: *u8
+    len: usize
+}
+
+/// Prepares a private key from its primes: the modulus and the public exponent, p and q, dP = d mod p - 1, dQ = d mod q - 1 and
+/// qInverse = 1/q mod p, as in the RSAPrivateKey of RFC 8017 appendix A.1.2. False when a number is malformed; numbers that do not belong
+/// together make `rsaPrivatePower` refuse.
+export fn rsaKeyInitPrimes(key: *RsaKey, n: RsaNumber, e: RsaNumber, p: RsaNumber, q: RsaNumber, dP: RsaNumber, dQ: RsaNumber,
+                           qInverse: RsaNumber) -> bool {
+    key.hasPrimes = true
+    if !rsaPublicKeyInit(&key.open, n.bytes, n.len, e.bytes, e.len) || !primeInit(&key.p, p) || !primeInit(&key.q, q) { return false }
+    local pn = key.p.n
+    local good = readSecret(&key.dP[0], pn, dP) && readSecret(&key.dQ[0], key.q.n, dQ) && readSecret(&key.qInverse[0], pn, qInverse)
+    montTo(&key.p, &key.qInverse[0], &key.qInverse[0])
+    return good
+}
+
+/// Reads a secret of at most 8 n bytes. How long it is shows, its value does not.
+fn readSecret(out: *u64, n: usize, number: RsaNumber) -> bool {
+    return number.len > 0 && bnFromBytes(out, n, number.bytes, number.len) // ct: public
+}
+
+/// The arithmetic modulo a secret prime. That it is odd, and how long it is, is no secret.
+fn primeInit(c: *Mont, prime: RsaNumber) -> bool {
+    local m: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    if prime.len < 16 || prime.len > RSA_MAX_BYTES || !readSecret(&m[0], limbsFor(prime.len), prime) { return false }
+    if (m[0] & 1) == 0 { return false } // ct: public
+    montInit(c, &m[0], limbsFor(prime.len))
+    bnWipe(&m[0], MAX_LIMBS)
+    return true
+}
+
+export fn rsaKeyWipe(key: *RsaKey) { secureZero(key as *u8, sizeOf(RsaKey)) }
+
+/// out = input^e mod n, for an input of `size` bytes; writes as many. False when the input is not below n.
+export fn rsaPublicPower(key: *RsaPublicKey, input: *u8, out: *u8) -> bool {
+    local x: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    bnFromBytes(&x[0], key.limbs, input, key.size)
+    if bnBelow(&x[0], &key.modulus.m[0], key.limbs) == 0 { return false }
+    openPower(key, &x[0], &x[0])
+    bnToBytes(&x[0], key.limbs, out, key.size)
+    return true
+}
+
+fn openPower(key: *RsaPublicKey, r: *u64, x: *u64) {
+    montTo(&key.modulus, r, x)
+    montPowPublic(&key.modulus, r, r, &key.e[0], key.eLimbs)
+    montFrom(&key.modulus, r, r)
+}
+
+/// out = input^d mod n, for an input of `size` bytes; writes as many. False, with nothing written, when the input is not below n or the
+/// result fails its check.
+export fn rsaPrivatePower(key: *RsaKey, input: *u8, out: *u8) -> bool {
+    local n = key.open.limbs
+    local x: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    local r: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    bnFromBytes(&x[0], n, input, key.open.size)
+    // what is signed or deciphered is below n, or the caller made a mistake
+    if bnBelow(&x[0], &key.open.modulus.m[0], n) == 0 { return false } // ct: public
+    if key.hasPrimes {
+        if !powerByPrimes(key, &r[0], &x[0]) { return false } // ct: public
+    } else {
+        montTo(&key.open.modulus, &r[0], &x[0])
+        montPow(&key.open.modulus, &r[0], &r[0], &key.d[0], n)
+        montFrom(&key.open.modulus, &r[0], &r[0])
+    }
+    if key.open.eLimbs != 0 {
+        local again: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+        openPower(&key.open, &again[0], &r[0])
+        // the same for every key whose numbers belong together, but for a fault of the machine
+        if !bnEqual(&again[0], &x[0], n) { return false } // ct: public
+    }
+    bnToBytes(&r[0], n, out, key.open.size)
+    return true
+}
+
+/// r = x^d mod p q by Garner's formula: r = b + q ((a - b) / q mod p), for a = x^dP mod p and b = x^dQ mod q. False when p q is longer than
+/// the modulus, as it is not the modulus then.
+fn powerByPrimes(key: *RsaKey, r: *u64, x: *u64) -> bool {
+    local n = key.open.limbs
+    local pn = key.p.n
+    local qn = key.q.n
+    local a: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    local b: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    local t: [u64; MAX_LIMBS] = [0; MAX_LIMBS]
+    montMod(&key.p, &t[0], x, n)
+    montTo(&key.p, &a[0], &t[0])
+    montPow(&key.p, &a[0], &a[0], &key.dP[0], pn)
+    montFrom(&key.p, &a[0], &a[0])
+    montMod(&key.q, &t[0], x, n)
+    montTo(&key.q, &b[0], &t[0])
+    montPow(&key.q, &b[0], &b[0], &key.dQ[0], qn)
+    montFrom(&key.q, &b[0], &b[0])
+
+    montMod(&key.p, &t[0], &b[0], qn)
+    modSub(&key.p, &a[0], &a[0], &t[0])
+    montMul(&key.p, &a[0], &a[0], &key.qInverse[0])
+    // product takes two numbers of one length
+    local wide: [u64; 2 * MAX_LIMBS] = [0; 2 * MAX_LIMBS]
+    local longer = pn > qn ? pn : qn
+    product(&wide[0], &a[0], &key.q.m[0], longer)
+    local carry = bnAdd(&wide[0], &wide[0], &b[0], longer)
+    for i in longer..2 * longer {
+        wide[i] = __builtin_wrappingAdd(wide[i], carry)
+        carry = (wide[i] < carry) as u64
+    }
+    for i in 0..n { r[i] = wide[i] }
+    bnWipe(&a[0], MAX_LIMBS)
+    bnWipe(&b[0], MAX_LIMBS)
+    return 2 * longer <= n || bnIsZero(&wide[n], 2 * longer - n)
+}

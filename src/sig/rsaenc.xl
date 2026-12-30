@@ -1,45 +1,18 @@
 // sig/rsaenc: RSA encryption and decryption (RFC 8017, https://www.rfc-editor.org/rfc/rfc8017): PKCS#1 v1.5
 // (section 7.2) and OAEP (section 7.1) with MGF1 (appendix B.2.1). Moduli of 512 to 4096 bits. Keys are big-endian
-// bytes: the modulus n, the public exponent e and the private exponent d. The modular exponentiation is
-// `bignum` Montgomery arithmetic, whose time shows the size of the key and nothing of d. What the padding check of a
-// decryption takes does depend on the message. It is done in one pass with no early exit on the data, but
-// the Bleichenbacher-style oracles of PKCS#1 v1.5 are the caller's problem: prefer OAEP.
-from "../bignum" import Mont, montInit, montTo, montFrom, montPow, bnZero, bnFromBytes, bnToBytes, bnCmp
+// bytes: the modulus n, the public exponent e and the private exponent d, or a key that `rsacore` prepared. The powers
+// show the size of the key and nothing of d. The padding check of OAEP shows only whether it passed. That of PKCS#1 v1.5
+// takes a time that depends on the message, and its answer alone is what Bleichenbacher's attack needs: prefer OAEP.
+from "rsacore" import RsaKey, RsaPublicKey, RSA_MAX_BYTES, rsaKeyInit, rsaKeyWipe, rsaPublicKeyInit, rsaPublicPower, rsaPrivatePower
+from "../field/limbs" import isEqual, maskOf
 from "../hash/digest" import digest, digestLen
 from "std/random/entropy" import randomBytes
 from "std/mem/mem" import currentAllocator
 
-define RSAENC_MAX_BYTES = 512
-
-/// x^e mod n for a modulus of `nlen` bytes (leading zero bytes allowed) and an exponent of `elen` bytes. Writes the
-/// result into `out` (k bytes, k the modulus length without leading zeros) and returns k, or 0 for an invalid key or
-/// an input that is not below n.
-fn modexp(n: *u8, nlen: usize, ex: *u8, elen: usize, x: *u8, xlen: usize, out: *u8) -> usize {
-    local off: usize = 0
-    while off < nlen && n[off] == 0 { off = off + 1 }
-    local mod: *u8 = &n[off]
-    local k: usize = nlen - off
-    if k < 64 || k > RSAENC_MAX_BYTES || (mod[k - 1] & 1) == 0 { return 0 }
-    if xlen != k || elen == 0 || elen > RSAENC_MAX_BYTES { return 0 }
-    local limbs: usize = (k + 3) / 4
-    local m: [u32; 130] = [0; 130]
-    local v: [u32; 130] = [0; 130]
-    local e: [u32; 130] = [0; 130]
-    if !bnFromBytes(&m[0], limbs, mod, k) { return 0 }
-    if !bnFromBytes(&v[0], limbs, x, k) { return 0 }
-    if bnCmp(&v[0], &m[0], limbs) >= 0 { return 0 }
-    local elimbs: usize = (elen + 3) / 4
-    bnZero(&e[0], 130)
-    if !bnFromBytes(&e[0], elimbs, ex, elen) { return 0 }
-    local c: Mont = Mont { }
-    montInit(&c, &m[0], limbs)
-    local vm: [u32; 130] = [0; 130]
-    local rm: [u32; 130] = [0; 130]
-    montTo(&c, &vm[0], &v[0])
-    montPow(&c, &rm[0], &vm[0], &e[0], elimbs)
-    montFrom(&c, &rm[0], &rm[0])
-    bnToBytes(&rm[0], limbs, out, k)
-    return k
+/// x^e mod n into `out`; gives the length of the modulus, which x and `out` have too, or 0 for an invalid key.
+fn encipher(n: *u8, nlen: usize, e: *u8, elen: usize, x: *u8, out: *u8) -> usize {
+    local key: RsaPublicKey = RsaPublicKey { }
+    return rsaPublicKeyInit(&key, n, nlen, e, elen) && rsaPublicPower(&key, x, out) ? key.size : 0
 }
 
 /// MGF1 (RFC 8017 appendix B.2.1) of any seed length: `out[0..len)` = concatenated digests of seed || counter.
@@ -107,7 +80,7 @@ export fn rsaEncryptPkcs1(n: *u8, nlen: usize, e: *u8, elen: usize, msg: *u8, ml
         em[3 + ps + i] = msg[i]
         i = i + 1
     }
-    local r: usize = modexp(n, nlen, e, elen, em, k, out)
+    local r: usize = encipher(n, nlen, e, elen, em, out)
     currentAllocator.free(em as *void)
     return r
 }
@@ -115,41 +88,24 @@ export fn rsaEncryptPkcs1(n: *u8, nlen: usize, e: *u8, elen: usize, msg: *u8, ml
 /// PKCS#1 v1.5 decryption (section 7.2.2). Writes the message to `out` (capacity `cap`) and returns its length, or -1
 /// when the padding is invalid, the message does not fit, or the key is invalid.
 export fn rsaDecryptPkcs1(n: *u8, nlen: usize, d: *u8, dlen: usize, c: *u8, clen: usize, out: *u8, cap: usize) -> isize {
-    local k: usize = trimmedLen(n, nlen)
-    if clen != k { return -1 }
-    local em: *u8 = currentAllocator.alloc(k, 1) as *u8
-    if em == nil { panic("rsaDecryptPkcs1: out of memory") }
-    if modexp(n, nlen, d, dlen, c, clen, em) != k {
-        currentAllocator.free(em as *void)
-        return -1
-    }
-    local ok: bool = em[0] == 0 && em[1] == 2
+    local key: RsaKey = RsaKey { }
+    local got: isize = -1
+    if rsaKeyInit(&key, n, nlen, nil, 0, d, dlen) { got = rsaDecryptPkcs1With(&key, c, clen, out, cap) } // ct: public
+    rsaKeyWipe(&key)
+    return got
+}
+
+/// `rsaDecryptPkcs1` with a key that `rsacore` prepared.
+export fn rsaDecryptPkcs1With(key: *RsaKey, c: *u8, clen: usize, out: *u8, cap: usize) -> isize {
+    local k = key.open.size
+    local em: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    if clen != k || !rsaPrivatePower(key, c, &em[0]) { return -1 }
+    // 0x00 || 0x02 || at least eight bytes that are not 0 || 0x00 || message
     local sep: usize = 0
-    local i: usize = 2
-    while i < k {
-        if em[i] == 0 {
-            if sep == 0 { sep = i }
-        }
-        i = i + 1
-    }
-    // the separator must exist, come after at least 8 padding bytes
-    if sep == 0 || sep < 10 { ok = false }
-    local mlen: usize = 0
-    if ok {
-        mlen = k - sep - 1
-        if mlen > cap {
-            ok = false
-        } else {
-            i = 0
-            while i < mlen {
-                out[i] = em[sep + 1 + i]
-                i = i + 1
-            }
-        }
-    }
-    currentAllocator.free(em as *void)
-    if !ok { return -1 }
-    return mlen as isize
+    for i in 2..k { if em[i] == 0 && sep == 0 { sep = i } }
+    if em[0] != 0 || em[1] != 2 || sep < 10 || k - sep - 1 > cap { return -1 }
+    for i in sep + 1..k { out[i - sep - 1] = em[i] }
+    return (k - sep - 1) as isize
 }
 
 /// OAEP encryption (RFC 8017 section 7.1.1) with hash `alg` and MGF1 of the same hash. `label` may be empty. Returns k
@@ -207,7 +163,7 @@ export fn rsaEncryptOaep(n: *u8, nlen: usize, e: *u8, elen: usize, alg: i32, lab
     }
     currentAllocator.free(dbMask as *void)
     currentAllocator.free(db as *void)
-    local r: usize = modexp(n, nlen, e, elen, em, k, out)
+    local r: usize = encipher(n, nlen, e, elen, em, out)
     currentAllocator.free(em as *void)
     return r
 }
@@ -216,77 +172,47 @@ export fn rsaEncryptOaep(n: *u8, nlen: usize, e: *u8, elen: usize, alg: i32, lab
 /// OAEP check fails for any reason (one error, so the caller learns nothing more).
 export fn rsaDecryptOaep(n: *u8, nlen: usize, d: *u8, dlen: usize, alg: i32, label: *u8, llen: usize,
                          c: *u8, clen: usize, out: *u8, cap: usize) -> isize {
-    local k: usize = trimmedLen(n, nlen)
-    local hl: usize = digestLen(alg)
+    local key: RsaKey = RsaKey { }
+    local got: isize = -1
+    if rsaKeyInit(&key, n, nlen, nil, 0, d, dlen) { got = rsaDecryptOaepWith(&key, alg, label, llen, c, clen, out, cap) } // ct: public
+    rsaKeyWipe(&key)
+    return got
+}
+
+/// `rsaDecryptOaep` with a key that `rsacore` prepared. The time shows whether the check passed and how long the message is, and not
+/// which part of the check failed (Manger, https://www.iacr.org/archive/crypto2001/21390229.pdf).
+export fn rsaDecryptOaepWith(key: *RsaKey, alg: i32, label: *u8, llen: usize, c: *u8, clen: usize, out: *u8, cap: usize) -> isize {
+    local k = key.open.size
+    local hl = digestLen(alg)
     if hl == 0 || k < 2 * hl + 2 || clen != k { return -1 }
-    local em: *u8 = currentAllocator.alloc(k, 1) as *u8
-    if em == nil { panic("rsaDecryptOaep: out of memory") }
-    if modexp(n, nlen, d, dlen, c, clen, em) != k {
-        currentAllocator.free(em as *void)
-        return -1
+    local em: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    if !rsaPrivatePower(key, c, &em[0]) { return -1 } // ct: public
+    // em = 0x00 || seed || db, both under a mask that the other one makes
+    local seed = &em[1]
+    local db = &em[1 + hl]
+    local dbLen = k - hl - 1
+    local mask: [u8; RSA_MAX_BYTES] = [0; RSA_MAX_BYTES]
+    mgf1(alg, db, dbLen, &mask[0], hl)
+    for i in 0..hl { seed[i] ^= mask[i] }
+    mgf1(alg, seed, hl, &mask[0], dbLen)
+    for i in 0..dbLen { db[i] ^= mask[i] }
+    // db = Hash(label) || 0x00... || 0x01 || message
+    local want: [u8; 64] = [0; 64]
+    digest(alg, label, llen, &want[0])
+    local wrong = em[0] as u64
+    for i in 0..hl { wrong |= (db[i] ^ want[i]) as u64 }
+    local looking: u64 = 1                                      // until the byte that is not 0
+    local start: u64 = 0
+    for i in hl..dbLen {
+        local byte = db[i] as u64
+        local found = looking & (isEqual(byte, 0) ^ 1)
+        wrong |= found & (isEqual(byte, 1) ^ 1)
+        start |= maskOf(found) & (i + 1) as u64
+        looking ^= found
     }
-    local dbLen: usize = k - hl - 1
-    local lhash: [u8; 64] = [0; 64]
-    digest(alg, label, llen, &lhash[0])
-    local maskedSeed: [u8; 64] = [0; 64]
-    local i: usize = 0
-    while i < hl {
-        maskedSeed[i] = em[1 + i]
-        i = i + 1
-    }
-    local db: *u8 = currentAllocator.alloc(dbLen, 1) as *u8
-    if db == nil { panic("rsaDecryptOaep: out of memory") }
-    i = 0
-    while i < dbLen {
-        db[i] = em[1 + hl + i]
-        i = i + 1
-    }
-    local seedMask: [u8; 64] = [0; 64]
-    mgf1(alg, db, dbLen, &seedMask[0], hl)
-    local seed: [u8; 64] = [0; 64]
-    i = 0
-    while i < hl {
-        seed[i] = maskedSeed[i] ^ seedMask[i]
-        i = i + 1
-    }
-    local dbMask: *u8 = currentAllocator.alloc(dbLen, 1) as *u8
-    if dbMask == nil { panic("rsaDecryptOaep: out of memory") }
-    mgf1(alg, &seed[0], hl, dbMask, dbLen)
-    i = 0
-    while i < dbLen {
-        db[i] = db[i] ^ dbMask[i]
-        i = i + 1
-    }
-    local ok: bool = em[0] == 0
-    local diff: u8 = 0
-    i = 0
-    while i < hl {
-        diff = diff | (db[i] ^ lhash[i])
-        i = i + 1
-    }
-    if diff != 0 { ok = false }
-    // skip the zero padding; the next nonzero byte must be 1
-    local idx: usize = hl
-    while idx < dbLen && db[idx] == 0 {
-        idx = idx + 1
-    }
-    if idx >= dbLen || db[idx] != 1 { ok = false }
-    local mlen: usize = 0
-    if ok {
-        mlen = dbLen - idx - 1
-        if mlen > cap {
-            ok = false
-        } else {
-            i = 0
-            while i < mlen {
-                out[i] = db[idx + 1 + i]
-                i = i + 1
-            }
-        }
-    }
-    currentAllocator.free(dbMask as *void)
-    currentAllocator.free(db as *void)
-    currentAllocator.free(em as *void)
-    if !ok { return -1 }
-    return mlen as isize
+    if (wrong | looking) != 0 { return -1 } // ct: public
+    local length = dbLen - start as usize
+    if length > cap { return -1 } // ct: public
+    for i in 0..length { out[i] = db[start as usize + i] } // ct: public
+    return length as isize
 }

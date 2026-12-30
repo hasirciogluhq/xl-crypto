@@ -1,0 +1,490 @@
+// field/curve: points of the curves y^2 = x^3 + a x + b of ECDSA and ECDH: NIST P-256, P-384 and P-521 (FIPS 186-5 and SP 800-186,
+// https://csrc.nist.gov/pubs/sp/800/186/final), where a = -3, and secp256k1 (SEC 2, https://www.secg.org/sec2-v2.pdf), where a = 0.
+//
+// A point is x, y and z of n limbs each, one after the other, and stands for (x / z^2, y / z^3); z = 0 is the point at infinity. An affine
+// point is x and y alone. Coordinates are in Montgomery form. The formulas are those of https://hyperelliptic.org/EFD/g1p/auto-shortw-jacobian.html.
+//
+// `multiply` and `multiplyBase` do not show the scalar in their time. They add terms picked from a table that is read as a whole, for a
+// digit of 0 too. The formula for a sum fails when both points are the same, and then a doubling takes its place, behind a branch. The
+// multiples that meet there differ by less than the order for all but a few scalars that nobody finds by chance, so that branch tells
+// nothing.
+from "../bignum" import Mont, montInit, montMul, montSquare, montTo, montFrom, montInverse, modAdd, modSub
+from "../bignum" import bnZero, bnCopy, bnIsZero, bnBelow, bnEqual, bnMove, bnFromBytes
+from "limbs" import pick, isEqual
+from "digits" import WINDOW, MULTIPLES, digitAt, sparseDigits
+from "std/thread/sync" import Once, onceRun
+
+/// The most limbs of a coordinate, and of a point.
+export define COORDINATE = 9
+export define POINT = 27
+
+export struct Curve {
+    size: usize                                                 // bytes of a coordinate and of a scalar
+    n: usize                                                    // limbs of one
+    aIsZero: bool
+    field: Mont
+    order: Mont
+    b: [u64; COORDINATE]
+    base: [u64; POINT]
+    /// 1 to 16 times 2^(10 i) times the base point, for i = 0, 1 and so on, as affine points.
+    multiples: *u64
+}
+
+global p256: Curve
+global p384: Curve
+global p521: Curve
+global secp256k1: Curve
+global readyP256: Once
+global readyP384: Once
+global readyP521: Once
+global readySecp256k1: Once
+global tabledP256: Once
+global tabledP384: Once
+global tabledP521: Once
+global tabledSecp256k1: Once
+
+// One row of 16 points for two digits: 26, 39 and 53 rows for scalars of 256, 384 and 521 bits.
+global rowsP256: [u64; 3328]
+global rowsP384: [u64; 7488]
+global rowsP521: [u64; 15264]
+global rowsSecp256k1: [u64; 3328]
+
+export fn curveP256() -> *Curve {
+    onceRun(&readyP256, makeP256)
+    return &p256
+}
+
+export fn curveP384() -> *Curve {
+    onceRun(&readyP384, makeP384)
+    return &p384
+}
+
+export fn curveP521() -> *Curve {
+    onceRun(&readyP521, makeP521)
+    return &p521
+}
+
+export fn curveSecp256k1() -> *Curve {
+    onceRun(&readySecp256k1, makeSecp256k1)
+    return &secp256k1
+}
+
+fn makeP256() {
+    make(&p256, 32, false,
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+    p256.multiples = &rowsP256[0]
+}
+
+fn makeP384() {
+    make(&p384, 48, false,
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    p384.multiples = &rowsP384[0]
+}
+
+fn makeP521() {
+    make(&p521, 66, false,
+        "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+        "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+        "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+        "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650")
+    p521.multiples = &rowsP521[0]
+}
+
+fn makeSecp256k1() {
+    make(&secp256k1, 32, true,
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f",
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+        "0000000000000000000000000000000000000000000000000000000000000007",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8")
+    secp256k1.multiples = &rowsSecp256k1[0]
+}
+
+fn make(c: *Curve, size: usize, aIsZero: bool, prime: str, order: str, b: str, x: str, y: str) {
+    c.size = size
+    c.n = (size + 7) / 8
+    c.aIsZero = aIsZero
+    local plain: [u64; COORDINATE] = [0; COORDINATE]
+    fromHex(&plain[0], prime)
+    montInit(&c.field, &plain[0], c.n)
+    fromHex(&plain[0], order)
+    montInit(&c.order, &plain[0], c.n)
+    fromHex(&plain[0], b)
+    montTo(&c.field, &c.b[0], &plain[0])
+    fromHex(&plain[0], x)
+    montTo(&c.field, &c.base[0], &plain[0])
+    fromHex(&plain[0], y)
+    montTo(&c.field, &c.base[c.n], &plain[0])
+    bnCopy(&c.base[2 * c.n], &c.field.one[0], c.n)
+}
+
+fn fromHex(out: *u64, digits: str) {
+    bnZero(out, COORDINATE)
+    for i in 0..digits.len {
+        local d = digits[digits.len - 1 - i]
+        local value = (d >= b'a' ? d - b'a' + 10 : d - b'0') as u64
+        out[i / 16] |= value << (i % 16 * 4) as u64
+    }
+}
+
+// ---- Points ------------------------------------------------------------------------------------------------------------
+
+export fn isInfinity(c: *Curve, p: *u64) -> bool { return bnIsZero(&p[2 * c.n], c.n) }
+
+/// 1 when all limbs are 0, else 0.
+fn allZero(a: *u64, n: usize) -> u64 {
+    local any: u64 = 0
+    for i in 0..n { any |= a[i] }
+    return isEqual(any, 0)
+}
+
+/// Reads the affine point (x, y) from big-endian bytes and checks that the coordinates are below the prime and that the point is on the
+/// curve (SP 800-56A section 5.6.2.3.3, https://csrc.nist.gov/pubs/sp/800/56/a/r3/final). For public points.
+export fn readPoint(c: *Curve, p: *u64, x: *u8, y: *u8) -> bool {
+    local n = c.n
+    local f = &c.field
+    for bytes, i in [x, y] {
+        if !bnFromBytes(&p[i * n], n, *bytes, c.size) || bnBelow(&p[i * n], &f.m[0], n) == 0 { return false }
+        montTo(f, &p[i * n], &p[i * n])
+    }
+    bnCopy(&p[2 * n], &f.one[0], n)
+    local left: [u64; COORDINATE] = [0; COORDINATE]
+    local right: [u64; COORDINATE] = [0; COORDINATE]
+    montSquare(f, &left[0], &p[n])
+    montSquare(f, &right[0], p)
+    if !c.aIsZero { for _ in 0..3 { modSub(f, &right[0], &right[0], &f.one[0]) } }
+    montMul(f, &right[0], &right[0], p)
+    modAdd(f, &right[0], &right[0], &c.b[0])
+    return bnEqual(&left[0], &right[0], n)
+}
+
+/// The affine coordinates of p as plain numbers; `y` may be nil. Not for infinity.
+export fn affine(c: *Curve, p: *u64, x: *u64, y: *u64) {
+    local f = &c.field
+    local inverse: [u64; COORDINATE] = [0; COORDINATE]
+    local power: [u64; COORDINATE] = [0; COORDINATE]
+    montInverse(f, &inverse[0], &p[2 * c.n])
+    montSquare(f, &power[0], &inverse[0])
+    montMul(f, x, p, &power[0])
+    montFrom(f, x, x)
+    if y == nil { return }
+    montMul(f, &power[0], &power[0], &inverse[0])
+    montMul(f, y, &p[c.n], &power[0])
+    montFrom(f, y, y)
+}
+
+/// r = 2p; r may be p. For infinity too: z = 0 gives z = 0.
+fn double(c: *Curve, r: *u64, p: *u64) {
+    local n = c.n
+    local f = &c.field
+    local slope: [u64; COORDINATE] = [0; COORDINATE]            // 3 x^2 + a z^4
+    local square2: [u64; COORDINATE] = [0; COORDINATE]          // 2 y^2
+    local s: [u64; COORDINATE] = [0; COORDINATE]                // 4 x y^2
+    local t: [u64; COORDINATE] = [0; COORDINATE]
+    if c.aIsZero {
+        montSquare(f, &s[0], p)
+    } else {
+        // With a = -3 it is 3 (x + z^2) (x - z^2).
+        montSquare(f, &t[0], &p[2 * n])
+        modAdd(f, &slope[0], p, &t[0])
+        modSub(f, &t[0], p, &t[0])
+        montMul(f, &s[0], &slope[0], &t[0])
+    }
+    modAdd(f, &slope[0], &s[0], &s[0])
+    modAdd(f, &slope[0], &slope[0], &s[0])
+    montMul(f, &t[0], &p[n], &p[2 * n])
+    montSquare(f, &square2[0], &p[n])
+    modAdd(f, &square2[0], &square2[0], &square2[0])
+    modAdd(f, &s[0], &square2[0], &square2[0])
+    montMul(f, &s[0], &s[0], p)
+    modAdd(f, &r[2 * n], &t[0], &t[0])                          // z = 2 y z
+    montSquare(f, r, &slope[0])
+    modAdd(f, &t[0], &s[0], &s[0])
+    modSub(f, r, r, &t[0])                                      // x = slope^2 - 2 s
+    modSub(f, &s[0], &s[0], r)
+    montMul(f, &s[0], &s[0], &slope[0])
+    montSquare(f, &t[0], &square2[0])
+    modAdd(f, &t[0], &t[0], &t[0])
+    modSub(f, &r[n], &s[0], &t[0])                              // y = slope (s - x) - 8 y^4
+}
+
+/// What the two sums share: for h, the difference of the two x, and `slope`, that of the two y, both over a common z, and the first
+/// point's x and y over it, the coordinates x and y of the sum.
+fn chord(c: *Curve, r: *u64, h: *u64, slope: *u64, x1: *u64, y1: *u64) {
+    local n = c.n
+    local f = &c.field
+    local cube: [u64; COORDINATE] = [0; COORDINATE]             // h^3
+    local v: [u64; COORDINATE] = [0; COORDINATE]                // x1 h^2
+    local t: [u64; COORDINATE] = [0; COORDINATE]
+    montSquare(f, &t[0], h)
+    montMul(f, &cube[0], &t[0], h)
+    montMul(f, &v[0], &t[0], x1)
+    montMul(f, &t[0], &cube[0], y1)
+    montSquare(f, r, slope)
+    modSub(f, r, r, &cube[0])
+    modSub(f, r, r, &v[0])
+    modSub(f, r, r, &v[0])                                      // x = slope^2 - h^3 - 2 v
+    modSub(f, &v[0], &v[0], r)
+    montMul(f, &v[0], &v[0], slope)
+    modSub(f, &r[n], &v[0], &t[0])                              // y = slope (v - x) - y1 h^3
+}
+
+/// p += q for any two points; q is not p.
+fn add(c: *Curve, p: *u64, q: *u64) {
+    local n = c.n
+    local f = &c.field
+    local zz1: [u64; COORDINATE] = [0; COORDINATE]
+    local zz2: [u64; COORDINATE] = [0; COORDINATE]
+    local x1: [u64; COORDINATE] = [0; COORDINATE]
+    local y1: [u64; COORDINATE] = [0; COORDINATE]
+    local h: [u64; COORDINATE] = [0; COORDINATE]
+    local slope: [u64; COORDINATE] = [0; COORDINATE]
+    local sum: [u64; POINT] = [0; POINT]
+    montSquare(f, &zz1[0], &p[2 * n])
+    montSquare(f, &zz2[0], &q[2 * n])
+    montMul(f, &x1[0], p, &zz2[0])
+    montMul(f, &h[0], q, &zz1[0])
+    modSub(f, &h[0], &h[0], &x1[0])
+    montMul(f, &zz2[0], &zz2[0], &q[2 * n])
+    montMul(f, &y1[0], &p[n], &zz2[0])
+    montMul(f, &zz1[0], &zz1[0], &p[2 * n])
+    montMul(f, &slope[0], &q[n], &zz1[0])
+    modSub(f, &slope[0], &slope[0], &y1[0])
+    local none1 = allZero(&p[2 * n], n)
+    local none2 = allZero(&q[2 * n], n)
+    if allZero(&h[0], n) & allZero(&slope[0], n) & (none1 ^ 1) & (none2 ^ 1) != 0 { // ct: public
+        double(c, p, p)
+        return
+    }
+    // The same x with another y is p = -q: z becomes 0, infinity.
+    montMul(f, &sum[2 * n], &p[2 * n], &q[2 * n])
+    montMul(f, &sum[2 * n], &sum[2 * n], &h[0])
+    chord(c, &sum[0], &h[0], &slope[0], &x1[0], &y1[0])
+    bnMove(&sum[0], p, none2, 3 * n)
+    bnMove(&sum[0], q, none1, 3 * n)
+    bnCopy(p, &sum[0], 3 * n)
+}
+
+/// p += q for an affine q, or nothing when `none` is 1; q is any number then.
+fn addAffine(c: *Curve, p: *u64, q: *u64, none: u64) {
+    local n = c.n
+    local f = &c.field
+    local zz: [u64; COORDINATE] = [0; COORDINATE]
+    local h: [u64; COORDINATE] = [0; COORDINATE]
+    local slope: [u64; COORDINATE] = [0; COORDINATE]
+    local sum: [u64; POINT] = [0; POINT]
+    montSquare(f, &zz[0], &p[2 * n])
+    montMul(f, &h[0], q, &zz[0])
+    modSub(f, &h[0], &h[0], p)
+    montMul(f, &zz[0], &zz[0], &p[2 * n])
+    montMul(f, &slope[0], &q[n], &zz[0])
+    modSub(f, &slope[0], &slope[0], &p[n])
+    local first = allZero(&p[2 * n], n)
+    if allZero(&h[0], n) & allZero(&slope[0], n) & (first ^ 1) & (none ^ 1) != 0 { // ct: public
+        double(c, p, p)
+        return
+    }
+    montMul(f, &sum[2 * n], &p[2 * n], &h[0])
+    chord(c, &sum[0], &h[0], &slope[0], p, &p[n])
+    bnMove(&sum[0], q, first, 2 * n)
+    bnMove(&sum[2 * n], &f.one[0], first, n)
+    bnMove(&sum[0], p, none, 3 * n)
+    bnCopy(p, &sum[0], 3 * n)
+}
+
+/// y = -y when `bit` is 1.
+fn negate(f: *Mont, y: *u64, bit: u64) {
+    local zero: [u64; COORDINATE] = [0; COORDINATE]
+    modSub(f, &zero[0], &zero[0], y)
+    bnMove(y, &zero[0], bit, f.n)
+}
+
+// ---- Scalars -----------------------------------------------------------------------------------------------------------
+
+/// The digits of a scalar: 5 bits each, and one bit more than the order has, for the last carry.
+fn digits(c: *Curve) -> usize { return c.size == 66 ? 105 : (c.size * 8 + WINDOW) / WINDOW }
+
+/// r = k p for a k below the order of p. Constant time in k.
+export fn multiply(c: *Curve, r: *u64, k: *u64, p: *u64) {
+    local n = c.n
+    local table: [u64; MULTIPLES * POINT] = [0; MULTIPLES * POINT]
+    multiplesOf(c, &table[0], p)
+    local i = digits(c) - 1
+    local (first, _) = digitAt(k, n, i)
+    pick(r, &table[0], MULTIPLES, __builtin_wrappingSub(first, 1), 3 * n)
+    local term: [u64; POINT] = [0; POINT]
+    while i > 0 {
+        i--
+        for _ in 0..WINDOW { double(c, r, r) }
+        local (size, negative) = digitAt(k, n, i)
+        pick(&term[0], &table[0], MULTIPLES, __builtin_wrappingSub(size, 1), 3 * n)
+        negate(&c.field, &term[n], negative)
+        add(c, r, &term[0])
+    }
+}
+
+/// p, 2p and so on to 16p, one after the other.
+fn multiplesOf(c: *Curve, table: *u64, p: *u64) {
+    local point = 3 * c.n
+    bnCopy(table, p, point)
+    for i in 1..MULTIPLES as usize {
+        if i % 2 == 1 {
+            double(c, &table[i * point], &table[i / 2 * point])
+        } else {
+            bnCopy(&table[i * point], &table[(i - 1) * point], point)
+            add(c, &table[i * point], p)
+        }
+    }
+}
+
+/// r = k times the base point, for a k below the order. Constant time in k.
+export fn multiplyBase(c: *Curve, r: *u64, k: *u64) {
+    prepareBase(c)
+    bnZero(r, 3 * c.n)
+    addDigits(c, r, k, 1)
+    for _ in 0..WINDOW { double(c, r, r) }
+    addDigits(c, r, k, 0)
+}
+
+/// Adds the terms of the even digits of k, or those of the odd ones without their factor of 32.
+fn addDigits(c: *Curve, r: *u64, k: *u64, odd: usize) {
+    local n = c.n
+    local term: [u64; 2 * COORDINATE] = [0; 2 * COORDINATE]
+    local i = odd
+    while i < digits(c) {
+        local (size, negative) = digitAt(k, n, i)
+        pick(&term[0], &c.multiples[i / 2 * MULTIPLES * 2 * n], MULTIPLES, __builtin_wrappingSub(size, 1), 2 * n)
+        negate(&c.field, &term[n], negative)
+        addAffine(c, r, &term[0], isEqual(size, 0))
+        i += 2
+    }
+}
+
+/// Fills the table of the base point at the first use of a curve.
+fn prepareBase(c: *Curve) {
+    if c == &p256 {
+        onceRun(&tabledP256, || fillBase(&p256))
+    } else if c == &p384 {
+        onceRun(&tabledP384, || fillBase(&p384))
+    } else if c == &p521 {
+        onceRun(&tabledP521, || fillBase(&p521))
+    } else {
+        onceRun(&tabledSecp256k1, || fillBase(&secp256k1))
+    }
+}
+
+/// Rows of the table that are made affine together, with one inversion.
+define TOGETHER = 4
+
+fn fillBase(c: *Curve) {
+    local n = c.n
+    local affinePoint = 2 * n
+    local point = 3 * n
+    local row: [u64; MULTIPLES * POINT] = [0; MULTIPLES * POINT]
+    local first: [u64; POINT] = [0; POINT]
+    local zs: [u64; TOGETHER * MULTIPLES * COORDINATE] = [0; TOGETHER * MULTIPLES * COORDINATE]
+    bnCopy(&first[0], &c.base[0], point)
+    local rows = (digits(c) + 1) / 2
+    local waiting: usize = 0
+    for i in 0..rows {
+        multiplesOf(c, &row[0], &first[0])
+        for e in 0..MULTIPLES as usize {
+            bnCopy(&c.multiples[(i * MULTIPLES + e) * affinePoint], &row[e * point], affinePoint)
+            bnCopy(&zs[(waiting * MULTIPLES + e) * n], &row[e * point + affinePoint], n)
+        }
+        waiting++
+        if waiting == TOGETHER || i + 1 == rows {
+            makeAffine(c, &c.multiples[(i + 1 - waiting) * MULTIPLES * affinePoint], &zs[0], waiting * MULTIPLES)
+            waiting = 0
+        }
+        // The next row starts at 1024 times this one, 64 times its last point.
+        bnCopy(&first[0], &row[(MULTIPLES - 1) * point], point)
+        for _ in 0..6 { double(c, &first[0], &first[0]) }
+    }
+}
+
+/// Divides the `count` pairs of x and y by the squares and cubes of their z, none of which is 0: one inversion of the product of all, from
+/// which each inverse comes back with three products (Montgomery's trick).
+fn makeAffine(c: *Curve, points: *u64, zs: *u64, count: usize) {
+    local n = c.n
+    local f = &c.field
+    local before: [u64; TOGETHER * MULTIPLES * COORDINATE] = [0; TOGETHER * MULTIPLES * COORDINATE]
+    local all: [u64; COORDINATE] = [0; COORDINATE]
+    bnCopy(&all[0], &f.one[0], n)
+    for i in 0..count {
+        bnCopy(&before[i * n], &all[0], n)
+        montMul(f, &all[0], &all[0], &zs[i * n])
+    }
+    montInverse(f, &all[0], &all[0])
+    local inverse: [u64; COORDINATE] = [0; COORDINATE]
+    local power: [u64; COORDINATE] = [0; COORDINATE]
+    local i = count
+    while i > 0 {
+        i--
+        montMul(f, &inverse[0], &all[0], &before[i * n])
+        montMul(f, &all[0], &all[0], &zs[i * n])
+        local p = &points[2 * i * n]
+        montSquare(f, &power[0], &inverse[0])
+        montMul(f, p, p, &power[0])
+        montMul(f, &power[0], &power[0], &inverse[0])
+        montMul(f, &p[n], &p[n], &power[0])
+    }
+}
+
+/// r = u times the base point + v p, for public scalars below the order: the time shows them.
+export fn multiplyBoth(c: *Curve, r: *u64, u: *u64, v: *u64, p: *u64) {
+    prepareBase(c)
+    local n = c.n
+    local point = 3 * n
+    // p, 3p and so on to 15p for the digits of v.
+    local odd: [u64; 8 * POINT] = [0; 8 * POINT]
+    local twice: [u64; POINT] = [0; POINT]
+    double(c, &twice[0], p)
+    bnCopy(&odd[0], p, point)
+    for i in 1..8 as usize {
+        bnCopy(&odd[i * point], &odd[(i - 1) * point], point)
+        add(c, &odd[i * point], &twice[0])
+    }
+    local naf: [i8; 522] = [0; 522]
+    local i = sparseDigits(&naf[0], v, n)
+    bnZero(r, point)
+    // The terms of the base point need five doublings only, and take the last ones.
+    if i < WINDOW + 1 { i = WINDOW + 1 }
+    while i > 0 {
+        i--
+        double(c, r, r)
+        if naf[i] != 0 {
+            local d = naf[i] as i32
+            bnCopy(&twice[0], &odd[((d < 0 ? -d : d) / 2) as usize * point], point)
+            negate(&c.field, &twice[n], d < 0 ? 1 : 0)
+            add(c, r, &twice[0])
+        }
+        if i == WINDOW { addPublicDigits(c, r, u, 1) }
+    }
+    addPublicDigits(c, r, u, 0)
+}
+
+/// `addDigits` for a public scalar: goes straight to the entry, and leaves out the zeros.
+fn addPublicDigits(c: *Curve, r: *u64, k: *u64, odd: usize) {
+    local n = c.n
+    local term: [u64; 2 * COORDINATE] = [0; 2 * COORDINATE]
+    local i = odd
+    while i < digits(c) {
+        local (size, negative) = digitAt(k, n, i)
+        if size != 0 {
+            bnCopy(&term[0], &c.multiples[(i / 2 * MULTIPLES + size as usize - 1) * 2 * n], 2 * n)
+            negate(&c.field, &term[n], negative)
+            addAffine(c, r, &term[0], 0)
+        }
+        i += 2
+    }
+}

@@ -1,0 +1,485 @@
+// field/limbs: the arithmetic below `bignum` and the curves: numbers of n limbs of 64 bits, the lowest first, behind plain pointers.
+//
+// arm64 has it in assembly (arm64.xl). Everywhere else it is the code below, which reads as the definition of what the assembly does; the
+// tests of field.test.xl compare the two. On a 32-bit processor the inner loop works on halves of limbs, which lie in memory in the same
+// order, as a product of 64 by 64 bits is four of its own there.
+//
+// Constant time: the work depends on n, never on a limb.
+from "std/testing/assert" import assert
+#if arch == "aarch64"
+from "arm64" import montgomery4, montgomery6, montgomerySquare4, montgomerySquare6, product7, product8, product9, square7, square8, square9
+from "arm64" import reduction7, reduction9, sum4, sum6, sum7, sum9, difference4, difference6, difference7, difference9, fold521
+from "arm64" import addProduct8, reduce8, addLimbs, doubleAndAdd, subtractLimbs, pick8, pick4, pick2
+from "arm64" import productP256 as armProductP256, squareP256 as armSquareP256, product25519 as armProduct25519
+from "arm64" import square25519 as armSquare25519, sum25519 as armSum25519, difference25519 as armDifference25519
+#endif
+
+/// The most limbs a number of this package has: 4096 bits.
+export define MAX_LIMBS = 64
+
+/// a + b + carry for a carry of 0 or 1: the lower 64 bits, and the carry out of them.
+@inline export fn addCarry(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    local s = __builtin_wrappingAdd(a, b)
+    local out = __builtin_wrappingAdd(s, carry)
+    return (out, (s < a) as u64 | (out < s) as u64)
+}
+
+/// a - b - borrow for a borrow of 0 or 1: the lower 64 bits, and whether it went below 0.
+@inline export fn subBorrow(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    local d = __builtin_wrappingSub(a, b)
+    local out = __builtin_wrappingSub(d, borrow)
+    return (out, (a < b) as u64 | (d < borrow) as u64)
+}
+
+/// The sum is right as a number of 65 bits: seen by halves of 32 bits, which carry into each other in plain sight.
+@proof fn addCarryIsTheSum() {
+    local a = __builtin_any<u64>()
+    local b = __builtin_any<u64>()
+    local carry = __builtin_any<u64>()
+    assume(carry <= 1)
+    local (sum, over) = addCarry(a, b, carry)
+    local low = (a & 0xffffffff) + (b & 0xffffffff) + carry
+    local high = (a >> 32) + (b >> 32) + (low >> 32)
+    assert!(sum == ((high & 0xffffffff) << 32 | (low & 0xffffffff)) && over == high >> 32)
+}
+
+/// Taking away is the opposite of adding: d + b + borrow is a again, and it carries exactly when the difference borrowed.
+@proof fn subBorrowIsTheOppositeOfAddCarry() {
+    local a = __builtin_any<u64>()
+    local b = __builtin_any<u64>()
+    local borrow = __builtin_any<u64>()
+    assume(borrow <= 1)
+    local (d, below) = subBorrow(a, b, borrow)
+    local (back, over) = addCarry(d, b, borrow)
+    assert!(back == a && over == below)
+}
+
+/// All ones when `bit` is 1, 0 when it is 0.
+@inline export fn maskOf(bit: u64) -> u64 { return __builtin_wrappingSub(0, bit) }
+
+/// `a` where the mask is all ones, `b` where it is 0.
+@inline export fn choose(mask: u64, a: u64, b: u64) -> u64 { return b ^ (mask & (a ^ b)) }
+
+@proof fn chooseTakesOne() {
+    local a = __builtin_any<u64>()
+    local b = __builtin_any<u64>()
+    assert!(choose(maskOf(1), a, b) == a && choose(maskOf(0), a, b) == b)
+}
+
+/// 1 when a and b are equal, else 0, without a branch.
+@inline export fn isEqual(a: u64, b: u64) -> u64 {
+    local differ = a ^ b
+    return ((differ | __builtin_wrappingSub(0, differ)) >> 63) ^ 1
+}
+
+@proof fn isEqualIsEquality() {
+    local a = __builtin_any<u64>()
+    local b = __builtin_any<u64>()
+    assert!(isEqual(a, b) == (a == b) as u64)
+}
+
+/// r[0..n] += a[0..n] * b; gives the carry, the limb above them.
+fn addProduct(r: *u64, a: *u64, n: usize, b: u64) -> u64 {
+#if pointerWidth == 64
+    local carry: u64 = 0
+    for i in 0..n {
+        local low = __builtin_wrappingMul(a[i], b)
+        local high = __builtin_mulHigh(a[i], b)
+        local s = __builtin_wrappingAdd(low, carry)
+        high += (s < low) as u64
+        local t = __builtin_wrappingAdd(s, r[i])
+        carry = high + (t < s) as u64
+        r[i] = t
+    }
+    return carry
+#else
+    local high = addHalves(r as *u32, a as *u32, 2 * n, b as u32) as u64
+    local above: u64 = addHalves(&(r as *u32)[1], a as *u32, 2 * n - 1, (b >> 32) as u32) as u64
+    // The last step of the second row would go above r: its product and the carries make the limb that is given back.
+    return (a[n - 1] >> 32) * (b >> 32) + high + above
+#endif
+}
+
+#if pointerWidth != 64
+/// `addProduct` on halves of limbs.
+fn addHalves(r: *u32, a: *u32, n: usize, b: u32) -> u32 {
+    local carry: u64 = 0
+    for i in 0..n {
+        local s = (a[i] as u64) * (b as u64) + r[i] as u64 + carry
+        r[i] = s as u32
+        carry = s >> 32
+    }
+    return carry as u32
+}
+#endif
+
+/// r = a - m when a, with the limb `over` above it, is not below m, else a. For a below 2 m.
+fn subtractOnce(r: *u64, a: *u64, over: u64, m: *u64, n: usize) {
+#if arch == "aarch64"
+    if n % 8 == 0 { return subtractLimbs(r, a, over, m, n) }
+#endif
+    local borrow: u64 = 0
+    for i in 0..n {
+        local (_, b) = subBorrow(a[i], m[i], borrow)
+        borrow = b
+    }
+    local take = maskOf(over | (borrow ^ 1))
+    borrow = 0
+    for i in 0..n {
+        local (d, b) = subBorrow(a[i], m[i] & take, borrow)
+        r[i] = d
+        borrow = b
+    }
+}
+
+/// r = table[index], from `count` numbers of `n` limbs one after the other. Reads all of them: which one is wanted does not show in the
+/// cache either. 0 when the index is none of them.
+export fn pick(r: *u64, table: *u64, count: usize, index: u64, n: usize) {
+    local at: usize = 0
+#if arch == "aarch64"
+    while at + 8 <= n {
+        pick8(&r[at], &table[at], count, index, 8 * n)
+        at += 8
+    }
+    if at + 4 <= n {
+        pick4(&r[at], &table[at], count, index, 8 * n)
+        at += 4
+    }
+    if at + 2 <= n {
+        pick2(&r[at], &table[at], count, index, 8 * n)
+        at += 2
+    }
+#endif
+    if at == n { return }
+    for i in at..n { r[i] = 0 }
+    for e in 0..count {
+        local mask = maskOf(isEqual(e as u64, index))
+        local entry = &table[e * n]
+        for i in at..n { r[i] |= mask & entry[i] }
+    }
+}
+
+/// r[2n] = a * b; r is neither of them.
+export fn product(r: *u64, a: *u64, b: *u64, n: usize) {
+#if arch == "aarch64"
+    switch n {
+        case 7 { return product7(r, a, b) }
+        case 8 { return product8(r, a, b) }
+        case 9 { return product9(r, a, b) }
+        default { }
+    }
+    if n % 8 == 0 {
+        for i in 0..n { r[i] = 0 }
+        local at: usize = 0
+        while at < n {
+            for i in 0..8 as usize { r[n + at + i] = 0 }
+            addProduct8(&r[at], a, n, &b[at], &r[n + at])
+            at += 8
+        }
+        return
+    }
+#endif
+    for i in 0..n { r[i] = 0 }
+    for i in 0..n { r[i + n] = addProduct(&r[i], a, n, b[i]) }
+}
+
+/// r[2n] = a^2; r is not a.
+export fn square(r: *u64, a: *u64, n: usize) {
+#if arch == "aarch64"
+    switch n {
+        case 7 { return square7(r, a) }
+        case 8 { return square8(r, a) }
+        case 9 { return square9(r, a) }
+        default { }
+    }
+    if n == 16 { return squareByEights<MiddleRoom>(r, a, n) }
+    if n % 8 == 0 { return squareByEights<LongRoom>(r, a, n) }
+#endif
+    // The products of two different limbs once, then twice that, and the squares.
+    for i in 0..2 * n { r[i] = 0 }
+    for i in 0..n - 1 { r[i + n] = addProduct(&r[2 * i + 1], &a[i + 1], n - 1 - i, a[i]) }
+    local shifted: u64 = 0
+    local carry: u64 = 0
+    for i in 0..n {
+        local low = r[2 * i]
+        local high = r[2 * i + 1]
+        local (s, over) = addCarry(low << 1 | shifted, __builtin_wrappingMul(a[i], a[i]), carry)
+        local (t, up) = addCarry(high << 1 | low >> 63, __builtin_mulHigh(a[i], a[i]), over)
+        r[2 * i] = s
+        r[2 * i + 1] = t
+        shifted = high >> 63
+        carry = up
+    }
+}
+
+#if arch == "aarch64"
+/// The same with groups of eight limbs in place of limbs.
+fn squareByEights<Room>(r: *u64, a: *u64, n: usize) {
+    local room: Room = Room { }
+    local own = &room as *u64
+    for i in 0..2 * n { r[i] = 0 }
+    local at: usize = 0
+    while at < n {
+        square8(&own[2 * at], &a[at])
+        if at + 8 < n { addProduct8(&r[2 * at + 8], &a[at + 8], n - at - 8, &a[at], &r[n + at]) }
+        at += 8
+    }
+    doubleAndAdd(r, own, 2 * n)
+}
+#endif
+
+/// r = t[2n] / 2^(64n) mod m, after Montgomery (https://www.ams.org/journals/mcom/1985-44-170/S0025-5718-1985-0777282-X/), for an odd m,
+/// t < 2^(64n) m and `low` = -1/m mod 2^64. Writes t too.
+export fn reduce(r: *u64, t: *u64, m: *u64, low: u64, n: usize) {
+    local over: u64 = 0
+#if arch == "aarch64"
+    if n == 7 { return reduction7(r, t, m, low) }
+    if n == 9 { return reduction9(r, t, m, low) }
+    if n % 8 == 0 {
+        local at: usize = 0
+        local carry: [u64; 8] = [0; 8]
+        while at < n {
+            reduce8(&t[at], m, low, &carry[0])
+            if n > 8 { addProduct8(&t[at + 8], &m[8], n - 8, &t[at], &carry[0]) }
+            addLimbs(&t[at + n], &t[at + n], &carry[0], 8, &over)
+            at += 8
+        }
+        return subtractOnce(r, &t[n], over, m, n)
+    }
+#endif
+    for i in 0..n {
+        local carry = addProduct(&t[i], m, n, __builtin_wrappingMul(t[i], low))
+        local (s, up) = addCarry(t[i + n], carry, over)
+        t[i + n] = s
+        over = up
+    }
+    subtractOnce(r, &t[n], over, m, n)
+}
+
+/// r = a b / 2^(64n) mod m, for a b < 2^(64n) m; r may be one of them.
+export fn montgomery(r: *u64, a: *u64, b: *u64, m: *u64, low: u64, n: usize) {
+#if arch == "aarch64"
+    if n == 4 { return montgomery4(r, a, b, m, low) }
+    if n == 6 { return montgomery6(r, a, b, m, low) }
+#endif
+    // The sizes of the curves and of the primes of a 2048-bit RSA key have less room, because it is cleared each time.
+    if n <= 9 { return montgomeryIn<ShortRoom>(r, a, b, m, low, n) }
+    if n <= 16 { return montgomeryIn<MiddleRoom>(r, a, b, m, low, n) }
+    montgomeryIn<LongRoom>(r, a, b, m, low, n)
+}
+
+/// r = a^2 / 2^(64n) mod m; r may be a.
+export fn montgomerySquare(r: *u64, a: *u64, m: *u64, low: u64, n: usize) {
+#if arch == "aarch64"
+    if n == 4 { return montgomerySquare4(r, a, m, low) }
+    if n == 6 { return montgomerySquare6(r, a, m, low) }
+#endif
+    if n <= 9 { return montgomerySquareIn<ShortRoom>(r, a, m, low, n) }
+    if n <= 16 { return montgomerySquareIn<MiddleRoom>(r, a, m, low, n) }
+    montgomerySquareIn<LongRoom>(r, a, m, low, n)
+}
+
+/// Room for a number of double length.
+struct ShortRoom { limbs: [u64; 18] }
+struct MiddleRoom { limbs: [u64; 32] }
+struct LongRoom { limbs: [u64; 2 * MAX_LIMBS] }
+
+fn montgomeryIn<Room>(r: *u64, a: *u64, b: *u64, m: *u64, low: u64, n: usize) {
+    local room: Room = Room { }
+    local t = &room as *u64
+    product(t, a, b, n)
+    reduce(r, t, m, low, n)
+}
+
+fn montgomerySquareIn<Room>(r: *u64, a: *u64, m: *u64, low: u64, n: usize) {
+    local room: Room = Room { }
+    local t = &room as *u64
+    square(t, a, n)
+    reduce(r, t, m, low, n)
+}
+
+/// r = a + b mod m for a, b < m; r may be one of them.
+export fn sum(r: *u64, a: *u64, b: *u64, m: *u64, n: usize) {
+#if arch == "aarch64"
+    switch n {
+        case 4 { return sum4(r, a, b, m) }
+        case 6 { return sum6(r, a, b, m) }
+        case 7 { return sum7(r, a, b, m) }
+        case 9 { return sum9(r, a, b, m) }
+        default { }
+    }
+    if n % 8 == 0 {
+        local over: u64 = 0
+        addLimbs(r, a, b, n, &over)
+        return subtractLimbs(r, r, over, m, n)
+    }
+#endif
+    local carry: u64 = 0
+    for i in 0..n {
+        local (s, over) = addCarry(a[i], b[i], carry)
+        r[i] = s
+        carry = over
+    }
+    subtractOnce(r, r, carry, m, n)
+}
+
+/// r = a - b mod m for a, b < m; r may be one of them.
+export fn difference(r: *u64, a: *u64, b: *u64, m: *u64, n: usize) {
+#if arch == "aarch64"
+    switch n {
+        case 4 { return difference4(r, a, b, m) }
+        case 6 { return difference6(r, a, b, m) }
+        case 7 { return difference7(r, a, b, m) }
+        case 9 { return difference9(r, a, b, m) }
+        default { }
+    }
+#endif
+    local borrow: u64 = 0
+    for i in 0..n {
+        local (d, below) = subBorrow(a[i], b[i], borrow)
+        r[i] = d
+        borrow = below
+    }
+    local mask = maskOf(borrow)
+    local carry: u64 = 0
+    for i in 0..n {
+        local (s, over) = addCarry(r[i], m[i] & mask, carry)
+        r[i] = s
+        carry = over
+    }
+}
+
+// ---- The primes with a reduction of their own -----------------------------------------------------------------------
+
+/// p = 2^256 - 2^224 + 2^192 + 2^96 - 1 of the curve P-256; -1/p mod 2^64 is 1.
+export const P256: [u64; 4] = [0xffffffffffffffff, 0xffffffff, 0, 0xffffffff00000001]
+
+/// r = a b / 2^256 mod p of P-256, for a, b < 2^256 with a b < 2^256 p.
+export fn productP256(r: *u64, a: *u64, b: *u64) {
+#if arch == "aarch64"
+    armProductP256(r, a, b)
+#else
+    montgomery(r, a, b, &P256[0], 1, 4)
+#endif
+}
+
+export fn squareP256(r: *u64, a: *u64) {
+#if arch == "aarch64"
+    armSquareP256(r, a)
+#else
+    montgomerySquare(r, a, &P256[0], 1, 4)
+#endif
+}
+
+/// r = a b mod 2^521 - 1, for a, b below that prime.
+export fn product521(r: *u64, a: *u64, b: *u64) {
+    local t: [u64; 18] = [0; 18]
+    product(&t[0], a, b, 9)
+    reduce521(r, &t[0])
+}
+
+export fn square521(r: *u64, a: *u64) {
+    local t: [u64; 18] = [0; 18]
+    square(&t[0], a, 9)
+    reduce521(r, &t[0])
+}
+
+/// r = t mod p for p = 2^521 - 1 and t <= (p - 1)^2: the bits from 521 on count once more at the bottom.
+fn reduce521(r: *u64, t: *u64) {
+#if arch == "aarch64"
+    fold521(r, t)
+#else
+    // With 1 added, the sum of the two halves reaches 2^521 exactly when it is p or more; else the 1 is taken back.
+    local carry: u64 = 1
+    for i in 0..9 as usize {
+        local above = t[i + 9] << 55 | t[i + 8] >> 9
+        local (s, over) = addCarry(i == 8 ? t[8] & 0x1ff : t[i], above, carry)
+        r[i] = s
+        carry = over
+    }
+    local borrow = (r[8] >> 9) ^ 1
+    r[8] &= 0x1ff
+    for i in 0..9 as usize {
+        local (d, below) = subBorrow(r[i], 0, borrow)
+        r[i] = d
+        borrow = below
+    }
+#endif
+}
+
+// Numbers mod 2^255 - 19 are any four limbs: 2^256 is 38, and only the bytes that leave the program are brought below the prime.
+
+/// r = a b mod 2^255 - 19, below 2^256.
+export fn product25519(r: *u64, a: *u64, b: *u64) {
+#if arch == "aarch64"
+    armProduct25519(r, a, b)
+#else
+    local t: [u64; 8] = [0; 8]
+    product(&t[0], a, b, 4)
+    fold25519(r, &t[0])
+#endif
+}
+
+export fn square25519(r: *u64, a: *u64) {
+#if arch == "aarch64"
+    armSquare25519(r, a)
+#else
+    local t: [u64; 8] = [0; 8]
+    square(&t[0], a, 4)
+    fold25519(r, &t[0])
+#endif
+}
+
+#if arch != "aarch64"
+/// r = t[8] mod 2^255 - 19, below 2^256: the upper four limbs count 38 times.
+fn fold25519(r: *u64, t: *u64) {
+    local top = addProduct(t, &t[4], 4, 38)
+    addSmall(r, t, 38 * top)
+}
+
+/// r = a + small, below 2^256; `small` is below 2^12, so after a carry out of the top the sum is small and 38 more do not carry.
+fn addSmall(r: *u64, a: *u64, small: u64) {
+    local carry = small
+    for i in 0..4 as usize {
+        r[i] = __builtin_wrappingAdd(a[i], carry)
+        carry = (r[i] < carry) as u64
+    }
+    r[0] += 38 * carry
+}
+#endif
+
+/// r = a + b mod 2^255 - 19, below 2^256.
+export fn sum25519(r: *u64, a: *u64, b: *u64) {
+#if arch == "aarch64"
+    armSum25519(r, a, b)
+#else
+    local carry: u64 = 0
+    for i in 0..4 as usize {
+        local (s, over) = addCarry(a[i], b[i], carry)
+        r[i] = s
+        carry = over
+    }
+    addSmall(r, r, 38 * carry)
+#endif
+}
+
+/// r = a - b mod 2^255 - 19, below 2^256.
+export fn difference25519(r: *u64, a: *u64, b: *u64) {
+#if arch == "aarch64"
+    armDifference25519(r, a, b)
+#else
+    local borrow: u64 = 0
+    for i in 0..4 as usize {
+        local (d, below) = subBorrow(a[i], b[i], borrow)
+        r[i] = d
+        borrow = below
+    }
+    borrow *= 38
+    for i in 0..4 as usize {
+        local d = __builtin_wrappingSub(r[i], borrow)
+        borrow = (r[i] < borrow) as u64
+        r[i] = d
+    }
+    r[0] -= 38 * borrow
+#endif
+}

@@ -1,8 +1,14 @@
 // RSA signing (RFC 8017): PKCS#1 v1.5 is deterministic, so the signature is compared byte for byte with the one
 // `openssl dgst -sha256 -sign` made with the same 1024-bit key over "abc"; PSS signs with a fixed salt and is checked
-// by the verifier, then rejected after one flipped bit.
+// by the verifier, then rejected after one flipped bit. The key of 2048 bits and what is made with it come from OpenSSL.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect, expectEq
 from "../src/sig/rsa" import rsaSignPkcs1, rsaSignPss, rsaVerifyPkcs1, rsaVerifyPss
+from "../src/sig/rsa" import rsaSignPkcs1With, rsaSignPssWith, rsaVerifyPkcs1With, rsaVerifyPssWith
+from "../src/sig/rsacore" import RsaKey, RsaPublicKey, rsaKeyInit, rsaPublicKeyInit, rsaPrivatePower
+from "../src/sig/rsaenc" import rsaEncryptOaep, rsaDecryptOaep, rsaDecryptOaepWith, rsaEncryptPkcs1, rsaDecryptPkcs1, rsaDecryptPkcs1With
+from "../src/sig/rsakeygen" import RsaParts, rsaGenerateKey, rsaGenerateParts, rsaKeyFromParts
+from "../src/x509/privkey" import PrivKey, privKeyParsePem, privKeyRsa
+from "../src/hash/digest" import digest, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA3_512, DIGEST_SHA1
 from "../src/hash/sha256" import sha256
 from "std/encoding/hex" import hexDecode
 from "std" import strlen
@@ -47,10 +53,180 @@ fn pss(t: *T) {
     expect(t, !rsaVerifyPss(&k.n[0], 128, &k.e[0], 3, &sig[0], 128, 1, &k.h[0], 32), "tampered rejected")
 }
 
+const PEM = """
+-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEAuondH6D0Atu2wqKi4XdrV/5+znSm1m9pOLTid2IPQVpXnSsf
+/6H5gWgprBJqkdcOiSS1MlaS2dZKFz7EoeGSRijtd9gvX7abtIlGi1TvhbF3+PLl
+X/aTSSOGkia8uSfnIMEhV9iZqJkjMNCgheAZ2NXSlAy9GQXTk7d0iP+w3bhl1Lff
+hWBw1Rtz/Hxho4GbAyJZv9q5itqGuve5Jcfx7SKAbOl1lQQYdv/oxj1I02y9DUdM
+lxdYKz84kmJHgNFZvD3M81Dg4EaUXFT18/BcOfnlSHV9Z5rronZzHE/LIK2KMUPW
+mKhDDPalthcjHnd0t8JeRVH67ax4n51SpjajMwIDAQABAoIBABjnALMRPKIJDNvs
+9EufMqBbpDgRkJg95VEhrL39REYYNmwP7sSkrfddnXqQNtPjXthmIx5mOlKEbf2u
+bneh8nIVUqZWIPTpHt46GUXOf+9cIsUEQCTQeRche/yU2UrqjctsnPPqQZElaHJC
+17snkKvG18bV8ISfp4An1JHZeJYQpjtu+H7T3Va31fBjWuQMVJyN6/OOXXBUJGMw
+ygc83Jc3r8Jgwr5yQ/ExpY24/0fi5BACE3VqzFL/KvpBcc1bG7l45gJFmNLMMISm
+TS1jtmhNxz4wyyQnu4Z/GkECzxr5JroKmtgw2/TG22whkgHBVE0GpX6sFK8bPl+6
+5jArTakCgYEA8Z7V+wfEy0pYWKMMU5QIB6KDTLGr7HAtc4gVzux9P6UoSz6J2JRO
+g3OSS2zDX45dZbPdlxKawMFCLcZHYU6uLXl48e9K5KlmnYKFyXsX66RiPi5/ghzl
+pw77rn96OW2EjlSzu5BA8VZkv3dJp+lo07EQhF8424jnRVK9MuVqGn0CgYEAxaPW
+XbGI6kID9UZhaqD7F7JcB5lWIJ9ieBRFVe5M5V4elEadfuM+ZItp5+x2/CzqPYti
+wrqU8ZnQoCFjFUgk1qCtSWkZwzQQwvKKJz5T5U3PnK+CmQlfg8Wklqub5LBfckXr
+k8R/qNyONO1XeD4PPekVrDbAoOUjYDdF8/K7c28CgYEA2XI82OIw9VM/FuYF3eHH
+KDfVOlxbgTmjben21nZ2caTNEoqBu+wcjKih7EdBvOl+nFy2+5K+uuIyEMf0zVnl
+3v8HHZRhLlBWDUK97IlfCa6yy4tFLW+cLjCJyIzpDm3FceJArngwOgGqQbW1D+w7
+buhXGQopPUmD+RtxMjDMwHECgYAx6zzUs2e6i2wGgn1OelSRWqpl/PPFD5zGaZBN
+sP/ZGxmsJ93V073JlXDtdEtlTE7pto/+UTQXhdss5uHo2Sz8zN6X4STxqe/l3W7J
+lLOKAkpC8A2Ta8ulM8FrkPKyI14oNcLXstTvqK1+bsgeBcbBw2KG+dlTiiySO8O+
+ZvuznwKBgQC74PKamo+QXqDImq+NzRleqW69kO83vONSe1nN2/ZBFpnMWqlankbY
+LaiMLl7tLPL14EemNT5tiQWLOAugd4gyCBAUDXXJctsrB5kayUQsq8YNcRwcE11k
+lIoxTlyXWC/xfiKG1d7rqQ4CYu7foTvvS/9TFNUtV5jgFOYP6HqAhw==
+-----END RSA PRIVATE KEY-----
+"""
+const PKCS1_SHA256 = "643e526259c9b6fc05dc09129c818ce501d1bd7d0408b87e3a3a5506811134426509bddd186d89e5dc02e6ea42dadbc751ad75bff40348b3d97016e8e04faa7f5682e15ebce0c0b775ddb0d6b5a9b1ccae9255a7015f8d3904cc7767a22a61b1d1288bf72f0213c75e9b755046c9f3de911186f0698c0f8d37d9f444a46c30b3cc055a482e5c778678847dafa7c8fce324fc374b1ab327cb5073a49697d5d3a0afea1a7998450333ba88c625b14463220a06f5f59a6afd17d9cbb3cfc3b5d9d532a5521b32dd503cb530a295fd81c95195358be0af335de2436ae750850ef1c1907e34d1cde75a005091ecb828a03a3d17ea4ee9e7078101ebd948dc93725575"
+const PKCS1_SHA3 = "2bacbf1c60019abe798e8509f5aa488b68291fb932caa802d99c9fa6942a99da239f8813ad346c471bc3758032d9f0df6d6b7c2853ceb29f3307d1ef97f375df454d49fe4666e1210001b3ddbd939d5af8cbe245af45922d6e71a62310e755011e03650f0362982a06cc56d7d7b9074a1fd9969f8b2613a39c256c8d5adaf3e4f88d631b7f4b962d296992ad89adc1dbf4146222776d0fd4875aaa6fe69c5af9c5c89c293716783428270cfc431db7b8b7086ab9d46f74bf496a46d21d8f8f9e6eecb6c57a78fd63c34f1b971bd615006e320ba63c4bd59a5086183710d097768dc15a8d779d92257aaeaaef658a68ff715a1c85ee544902d9dc9bf50be74098"
+const PSS_SHA384 = "958d086c37c7a3b8a2548fe3b690cf91ef0d08f535676d8301be070b5308abb6987aa295fa5f02ddfc567300664b32a71cdd98517c22d473eb620e77aa3a045030133d9eb98a0c377dbd877453fd17196a570ec776de236ffa5827b86d15aec400f20ce567ad359bf19c97c32f83af150ec421fb556c74b0b1e07325458bd1c6e60ab08acddd890e6cb8eb7946c5cae66052e96442e969da1846ab6ce548069bd2cb49dadd86bd1cc588d6ba1a57241c6d6fe7418600e84fab3cea0174d6bcd097e4c3874493af7cd5a47e46a66c6ec77ac186ae61c64087f961f68ef6e1e64939c77a275298a99774a7c284a9bcce04e3d55a33036a1b1f3b907a0f217ed526"
+const OAEP_SECRET = "5887e41c2ee6b46d93eeefc522fa7744207ec3d8a2a8151260767717215d6aa4e0cbe5057acf7c7ab735c84fa55113ece04ddbdb22981d1845ced3396078f3d40827c7c473edfe82528e3585d78d53276da2f3ecd26ac9ad7fa42b17b5f273edd1c0efd4a0671875595093da2525fd9ca4531c0b211f34d4aa0d27c7abea499eb27ad3505e22cecf02caf8547e84e3cdde8d4d225fd79333b65a832b331851ec712dc7f30e3987dbfe75501c002ae932a96c5d2f151c4b1787bec07d2080e097525c62c526cf97f2409ea00cdf1fa9f179a5cb29180aadb8848435ef0d66d239bc929093ed73ffe1fc604ae9c575e1124abbb12426e64d6bca4cebe861defbba"
+
+fn isHex(a: *u8, want: str) -> bool {
+    local w: [u8; 512] = [0; 512]
+    hexDecode(want.ptr, want.len, &w[0])
+    for i in 0..want.len / 2 { if a[i] != w[i] { return false } }
+    return true
+}
+
+/// The key of a file, by its primes and by d, and the signatures and messages of OpenSSL.
+fn fromFile(t: *T) {
+    local file: PrivKey = PrivKey { }
+    local key: RsaKey = RsaKey { }
+    local slow: RsaKey = RsaKey { }
+    expect(t, privKeyParsePem(PEM.ptr, PEM.len, &file) && file.nLen == 256 && file.pLen == 128 && file.eLen == 3, "the file")
+    expect(t, privKeyRsa(&file, &key) && key.hasPrimes, "a key with primes")
+    expect(t, rsaKeyInit(&slow, &file.n[0], 256, &file.e[0], 3, &file.d[0], file.dLen) && !slow.hasPrimes, "a key without")
+    local h: [u8; 64] = [0; 64]
+    local sig: [u8; 256] = [0; 256]
+    digest(DIGEST_SHA256, "abc", 3, &h[0])
+    expect(t, rsaSignPkcs1With(&key, DIGEST_SHA256, &h[0], 32, &sig[0]) == 256 && isHex(&sig[0], PKCS1_SHA256), "PKCS#1 with primes")
+    for i in 0..256 { sig[i] = 0 }
+    expect(t, rsaSignPkcs1With(&slow, DIGEST_SHA256, &h[0], 32, &sig[0]) == 256 && isHex(&sig[0], PKCS1_SHA256), "PKCS#1 by d")
+    expect(t, rsaVerifyPkcs1With(&key.open, &sig[0], 256, DIGEST_SHA256, &h[0], 32), "verifies")
+    expect(t, !rsaVerifyPkcs1With(&key.open, &sig[0], 256, DIGEST_SHA3_512, &h[0], 32), "with another hash length")
+    expect(t, rsaSignPkcs1With(&key, DIGEST_SHA1, &h[0], 20, &sig[0]) == 0, "SHA-1 has no place here")
+    digest(DIGEST_SHA3_512, "abc", 3, &h[0])
+    expect(t, rsaSignPkcs1With(&key, DIGEST_SHA3_512, &h[0], 64, &sig[0]) == 256 && isHex(&sig[0], PKCS1_SHA3), "PKCS#1 with SHA-3")
+    digest(DIGEST_SHA384, "abc", 3, &h[0])
+    hexDecode(PSS_SHA384.ptr, PSS_SHA384.len, &sig[0])
+    expect(t, rsaVerifyPssWith(&key.open, &sig[0], 256, DIGEST_SHA384, &h[0], 48), "PSS of OpenSSL")
+    expect(t, rsaSignPssWith(&key, DIGEST_SHA384, &h[0], 48, &h[0], &sig[0]) == 256
+        && rsaVerifyPssWith(&key.open, &sig[0], 256, DIGEST_SHA384, &h[0], 48), "PSS")
+
+    // Numbers that do not belong together give nothing away.
+    local bad = file
+    bad.dP[5] ^= 1
+    expect(t, privKeyRsa(&bad, &slow) && rsaSignPkcs1With(&slow, DIGEST_SHA384, &h[0], 48, &sig[0]) == 0, "a wrong dP")
+    bad = file
+    bad.p[127] ^= 1
+    expect(t, !privKeyRsa(&bad, &slow), "an even p")
+    bad = file
+    bad.p[3] ^= 1
+    expect(t, privKeyRsa(&bad, &slow) && rsaSignPkcs1With(&slow, DIGEST_SHA384, &h[0], 48, &sig[0]) == 0, "a wrong p")
+    // The edges of the input: n itself is refused, and 0, 1 and n - 1 are their own powers.
+    expect(t, !rsaPrivatePower(&key, &file.n[0], &sig[0]), "n")
+    local edge: [u8; 256] = [0; 256]
+    expect(t, rsaPrivatePower(&key, &edge[0], &sig[0]) && isZero(&sig[0], 256), "0")
+    edge[255] = 1
+    expect(t, rsaPrivatePower(&key, &edge[0], &sig[0]) && sig[255] == 1 && isZero(&sig[0], 255), "1")
+    for i in 0..256 { edge[i] = file.n[i] }
+    edge[255] -= 1
+    local same = rsaPrivatePower(&key, &edge[0], &sig[0])
+    for i in 0..256 { if sig[i] != edge[i] { same = false } }
+    expect(t, same, "n - 1")
+    for i in 0..256 { edge[i] = 0 }
+    // p: 0 modulo one prime
+    for i in 0..128 { edge[128 + i] = file.p[i] }
+    expect(t, rsaPrivatePower(&key, &edge[0], &sig[0]), "a multiple of p")
+}
+
+fn isZero(a: *u8, n: usize) -> bool {
+    for i in 0..n { if a[i] != 0 { return false } }
+    return true
+}
+
+fn encryption(t: *T) {
+    local file: PrivKey = PrivKey { }
+    local key: RsaKey = RsaKey { }
+    privKeyParsePem(PEM.ptr, PEM.len, &file)
+    privKeyRsa(&file, &key)
+    local c: [u8; 256] = [0; 256]
+    local out: [u8; 256] = [0; 256]
+    hexDecode(OAEP_SECRET.ptr, OAEP_SECRET.len, &c[0])
+    expect(t, rsaDecryptOaepWith(&key, DIGEST_SHA256, "label", 5, &c[0], 256, &out[0], 256) == 6 && isHex(&out[0], "736563726574"), "OAEP of OpenSSL")
+    expect(t, rsaDecryptOaepWith(&key, DIGEST_SHA256, "Label", 5, &c[0], 256, &out[0], 256) == -1, "another label")
+    expect(t, rsaDecryptOaepWith(&key, DIGEST_SHA256, "label", 5, &c[0], 256, &out[0], 5) == -1, "no room")
+    c[200] ^= 1
+    expect(t, rsaDecryptOaepWith(&key, DIGEST_SHA256, "label", 5, &c[0], 256, &out[0], 256) == -1, "a changed text")
+    for length in [0, 1, 190] {
+        expect(t, rsaEncryptOaep(&file.n[0], 256, &file.e[0], 3, DIGEST_SHA256, "", 0, PEM.ptr, *length as usize, &c[0]) == 256, "OAEP")
+        expect(t, rsaDecryptOaep(&file.n[0], 256, &file.d[0], file.dLen, DIGEST_SHA256, "", 0, &c[0], 256, &out[0], 256) == *length as isize
+            && startsAs(&out[0], *length as usize), "and back")
+        expect(t, rsaEncryptPkcs1(&file.n[0], 256, &file.e[0], 3, PEM.ptr, *length as usize, &c[0]) == 256, "PKCS#1")
+        expect(t, rsaDecryptPkcs1(&file.n[0], 256, &file.d[0], file.dLen, &c[0], 256, &out[0], 256) == *length as isize
+            && startsAs(&out[0], *length as usize), "and back")
+        expect(t, rsaDecryptPkcs1With(&key, &c[0], 256, &out[0], 256) == *length as isize, "with primes")
+    }
+    expect(t, rsaEncryptOaep(&file.n[0], 256, &file.e[0], 3, DIGEST_SHA256, "", 0, PEM.ptr, 191, &c[0]) == 0, "too long")
+}
+
+fn startsAs(a: *u8, n: usize) -> bool {
+    for i in 0..n { if a[i] != PEM[i] { return false } }
+    return true
+}
+
+/// New keys of sizes that fill their limbs and of one that does not.
+fn generated(t: *T) {
+    local h: [u8; 32] = [3; 32]
+    local e: [u8; 3] = [1, 0, 1]
+    local sig: [u8; 512] = [0; 512]
+    for bits in [512, 528, 1024] {
+        local size = *bits as usize / 8
+        local parts: RsaParts = RsaParts { }
+        local key: RsaKey = RsaKey { }
+        expect(t, rsaGenerateParts(*bits as usize, &parts) && rsaKeyFromParts(&key, &parts) && parts.n[0] >= 128, "a key")
+        if size >= 64 + 30 {
+            expect(t, rsaSignPkcs1With(&key, DIGEST_SHA256, &h[0], 32, &sig[0]) == size, "signs with its primes")
+            expect(t, rsaVerifyPkcs1(&parts.n[0], size, &e[0], 3, &sig[0], size, DIGEST_SHA256, &h[0], 32), "verifies")
+        }
+        local x: [u8; 512] = [0; 512]
+        local y: [u8; 512] = [0; 512]
+        x[size - 1] = 77
+        expect(t, rsaPrivatePower(&key, &x[0], &sig[0]) && rsaKeyInit(&key, &parts.n[0], size, &e[0], 3, &parts.d[0], size)
+            && rsaPrivatePower(&key, &x[0], &y[0]), "both powers")
+        local same = true
+        for i in 0..size { if sig[i] != y[i] { same = false } }
+        expect(t, same, "are the same")
+    }
+    expect(t, !rsaGenerateKey(500, &sig[0], &sig[0]) && !rsaGenerateKey(4112, &sig[0], &sig[0]), "sizes that are refused")
+}
+
+fn malformed(t: *T) {
+    local k: Key = Key { }
+    load(&k)
+    local open: RsaPublicKey = RsaPublicKey { }
+    expect(t, rsaPublicKeyInit(&open, &k.n[0], 128, &k.e[0], 3) && open.size == 128, "a good one")
+    expect(t, !rsaPublicKeyInit(&open, &k.n[0], 127, &k.e[0], 3) || open.size == 127, "a short one")
+    expect(t, !rsaPublicKeyInit(&open, &k.n[0], 63, &k.e[0], 3), "too short")
+    expect(t, !rsaPublicKeyInit(&open, &k.n[0], 128, &k.e[0], 0), "no exponent")
+    k.n[127] ^= 1
+    expect(t, !rsaPublicKeyInit(&open, &k.n[0], 128, &k.e[0], 3), "even")
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
     test(&s, "PKCS#1 v1.5 sign", pkcs1)
     test(&s, "PSS sign and verify", pss)
+    test(&s, "a key file of OpenSSL", fromFile)
+    test(&s, "encryption", encryption)
+    test(&s, "new keys", generated)
+    test(&s, "malformed keys", malformed)
     return suiteRun(&s)
 }

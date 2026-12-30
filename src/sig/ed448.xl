@@ -6,8 +6,10 @@
 // has H = B + A). The hash is SHAKE256 (FIPS 202) with the dom4 prefix "SigEd448" || 0x00 || 0x00 (RFC 8032 section 2.5, phflag 0
 // and an empty context). Encodings are 57 bytes: y little-endian, and bit 7 of byte 56 is the low bit of x.
 // Signing is constant-time: no branch and no index depends on the seed or on the nonce.
-from "../bignum" import Mont, montInit, montMul, montTo, montFrom, montPow, modAdd, modSub, bnZero, bnCopy, bnCmp, bnIsZero
-from "../bignum" import bnMod, bnPick
+from "../bignum" import Mont, montInit, montMul, montTo, montFrom, montMod, montInverse, montPowPublic, modAdd, modSub
+from "../bignum" import bnZero, bnCopy, bnCmp, bnIsZero, bnFromBytes, bnFromLittle, bnToLittle
+from "std/encoding/hex" import hexDecode
+from "../field/limbs" import pick
 from "../hash/sha3" import shake256
 from "std/mem/mem" import currentAllocator
 from "std/thread/sync" import Once, onceRun
@@ -18,85 +20,44 @@ define ED448_L = "3fffffffffffffffffffffffffffffffffffffffffffffffffffffff7cca23
 define ED448_D = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffffffff6756"
 define ED448_BX = "4f1970c66bed0ded221d15a622bf36da9e146570470f1767ea6de324a3d3a46412ae1af72ab66511433b80e18b00938e2626a82bc70cc05e"
 define ED448_BY = "693f46716eb6bc248876203756c9c7624bea73736ca3984087789c1e05a0c2d73ad3ff1ce67c39c4fdbd132c4ed7c8ad9808795bf230fa14"
-define ED448_PM2 = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffffffffd"
 define ED448_SQRT = "3fffffffffffffffffffffffffffffffffffffffffffffffffffffffc0000000000000000000000000000000000000000000000000000000"
 
 /// A point in extended coordinates, Montgomery form.
 export struct Ed448Point {
-    x: [u32; 14]
-    y: [u32; 14]
-    z: [u32; 14]
-    t: [u32; 14]
+    x: [u64; 7]
+    y: [u64; 7]
+    z: [u64; 7]
+    t: [u64; 7]
 }
 
 global ed448F: Mont          // GF(p)
 global ed448Once: Once
-global ed448D: [u32; 14]    // d, Montgomery form
+global ed448D: [u64; 7]    // d, Montgomery form
 global ed448Base: Ed448Point // B, Montgomery form
 global ed448L: Mont         // the group order L
-global ed448PM2: [u32; 14]  // p - 2 (inversion exponent)
-global ed448Sqrt: [u32; 14] // (p + 1) / 4 (square root exponent, p = 3 mod 4)
+global ed448Sqrt: [u64; 7] // (p + 1) / 4 (square root exponent, p = 3 mod 4)
 
-/// Parses big-endian hex `hex` into `n` little-endian 32-bit limbs; missing digits are zero.
-fn hexToLimbs(hex: str, out: *u32, n: usize) {
-    local i: usize = 0
-    while i < n {
-        local limb: u32 = 0
-        local k: usize = 0
-        while k < 8 {
-            local pos: usize = i * 8 + k
-            local v: u32 = 0
-            if pos < hex.len {
-                local c: u8 = hex[hex.len - 1 - pos]
-                if c >= 97 { v = (c - 87) as u32 } else { v = (c - 48) as u32 }
-            }
-            limb = limb | (v << ((k * 4) as u32))
-            k = k + 1
-        }
-        out[i] = limb
-        i = i + 1
-    }
+/// Parses 112 digits of big-endian hex into 7 limbs.
+fn fromHex(digits: str, out: *u64) {
+    local bytes: [u8; 56] = [0; 56]
+    hexDecode(digits.ptr, digits.len, &bytes[0])
+    bnFromBytes(out, 7, &bytes[0], 56)
 }
 
-/// Little-endian bytes `le[0..nbytes)` into `n` limbs (nbytes <= 4 n).
-fn leToLimbs(le: *u8, nbytes: usize, out: *u32, n: usize) {
-    local i: usize = 0
-    while i < n {
-        local limb: u32 = 0
-        local k: usize = 0
-        while k < 4 {
-            local pos: usize = i * 4 + k
-            if pos < nbytes { limb = limb | ((le[pos] as u32) << ((k * 8) as u32)) }
-            k = k + 1
-        }
-        out[i] = limb
-        i = i + 1
-    }
-}
-
-/// `n` limbs to `nbytes` little-endian bytes.
-fn limbsToLe(limbs: *u32, n: usize, out: *u8, nbytes: usize) {
-    local i: usize = 0
-    while i < nbytes {
-        out[i] = ((limbs[i / 4] >> (((i % 4) * 8) as u32)) & 0xff) as u8
-        i = i + 1
-    }
-}
-
-fn fromSmall(v: u32, out: *u32) {
-    bnZero(out, 14)
+fn fromSmall(v: u64, out: *u64) {
+    bnZero(out, 7)
     out[0] = v
 }
 
-fn feMul(a: *u32, b: *u32, out: *u32) { montMul(&ed448F, out, a, b) }
-fn feAdd(a: *u32, b: *u32, out: *u32) { modAdd(&ed448F, out, a, b) }
-fn feSub(a: *u32, b: *u32, out: *u32) { modSub(&ed448F, out, a, b) }
-fn feInv(a: *u32, out: *u32) { montPow(&ed448F, out, a, &ed448PM2[0], 14) }
+fn feMul(a: *u64, b: *u64, out: *u64) { montMul(&ed448F, out, a, b) }
+fn feAdd(a: *u64, b: *u64, out: *u64) { modAdd(&ed448F, out, a, b) }
+fn feSub(a: *u64, b: *u64, out: *u64) { modSub(&ed448F, out, a, b) }
+fn feInv(a: *u64, out: *u64) { montInverse(&ed448F, out, a) }
 
-fn feIsZero(a: *u32) -> bool {
-    local plain: [u32; 14] = [0; 14]
+fn feIsZero(a: *u64) -> bool {
+    local plain: [u64; 7] = [0; 7]
     montFrom(&ed448F, &plain[0], a)
-    return bnIsZero(&plain[0], 14)
+    return bnIsZero(&plain[0], 7)
 }
 
 fn edInit() {
@@ -104,39 +65,38 @@ fn edInit() {
 }
 
 fn edConstants() {
-    local p: [u32; 14] = [0; 14]
-    hexToLimbs(ED448_P, &p[0], 14)
-    montInit(&ed448F, &p[0], 14)
-    local l: [u32; 14] = [0; 14]
-    hexToLimbs(ED448_L, &l[0], 14)
-    montInit(&ed448L, &l[0], 14)
-    hexToLimbs(ED448_PM2, &ed448PM2[0], 14)
-    hexToLimbs(ED448_SQRT, &ed448Sqrt[0], 14)
-    local dp: [u32; 14] = [0; 14]
-    hexToLimbs(ED448_D, &dp[0], 14)
+    local p: [u64; 7] = [0; 7]
+    fromHex(ED448_P, &p[0])
+    montInit(&ed448F, &p[0], 7)
+    local l: [u64; 7] = [0; 7]
+    fromHex(ED448_L, &l[0])
+    montInit(&ed448L, &l[0], 7)
+    fromHex(ED448_SQRT, &ed448Sqrt[0])
+    local dp: [u64; 7] = [0; 7]
+    fromHex(ED448_D, &dp[0])
     montTo(&ed448F, &ed448D[0], &dp[0])
-    local bx: [u32; 14] = [0; 14]
-    local by: [u32; 14] = [0; 14]
-    hexToLimbs(ED448_BX, &bx[0], 14)
-    hexToLimbs(ED448_BY, &by[0], 14)
+    local bx: [u64; 7] = [0; 7]
+    local by: [u64; 7] = [0; 7]
+    fromHex(ED448_BX, &bx[0])
+    fromHex(ED448_BY, &by[0])
     montTo(&ed448F, &ed448Base.x[0], &bx[0])
     montTo(&ed448F, &ed448Base.y[0], &by[0])
-    bnCopy(&ed448Base.z[0], &ed448F.one[0], 14)
+    bnCopy(&ed448Base.z[0], &ed448F.one[0], 7)
     feMul(&ed448Base.x[0], &ed448Base.y[0], &ed448Base.t[0])
 }
 
 /// The unified addition law for a = 1 (extended coordinates, RFC 8032 section 5.2.4 and the add-2008-hwcd formulas).
 fn edAdd(p: *Ed448Point, q: *Ed448Point, out: *Ed448Point) {
-    local A: [u32; 14] = [0; 14]
-    local B: [u32; 14] = [0; 14]
-    local C: [u32; 14] = [0; 14]
-    local D: [u32; 14] = [0; 14]
-    local E: [u32; 14] = [0; 14]
-    local F: [u32; 14] = [0; 14]
-    local G: [u32; 14] = [0; 14]
-    local H: [u32; 14] = [0; 14]
-    local t1: [u32; 14] = [0; 14]
-    local t2: [u32; 14] = [0; 14]
+    local A: [u64; 7] = [0; 7]
+    local B: [u64; 7] = [0; 7]
+    local C: [u64; 7] = [0; 7]
+    local D: [u64; 7] = [0; 7]
+    local E: [u64; 7] = [0; 7]
+    local F: [u64; 7] = [0; 7]
+    local G: [u64; 7] = [0; 7]
+    local H: [u64; 7] = [0; 7]
+    local t1: [u64; 7] = [0; 7]
+    local t2: [u64; 7] = [0; 7]
     feMul(&p.x[0], &q.x[0], &A[0])
     feMul(&p.y[0], &q.y[0], &B[0])
     feMul(&p.t[0], &q.t[0], &t1[0])
@@ -159,20 +119,20 @@ fn edAdd(p: *Ed448Point, q: *Ed448Point, out: *Ed448Point) {
 /// The identity (0, 1, 1, 0).
 fn edIdentity(out: *Ed448Point) {
     fromSmall(0, &out.x[0])
-    bnCopy(&out.y[0], &ed448F.one[0], 14)
-    bnCopy(&out.z[0], &ed448F.one[0], 14)
+    bnCopy(&out.y[0], &ed448F.one[0], 7)
+    bnCopy(&out.z[0], &ed448F.one[0], 7)
     fromSmall(0, &out.t[0])
 }
 
 /// out = k * p for a little-endian scalar of `nbytes` bytes. Constant time: four bits at a time, an addition for each group (the law holds
 /// for the identity too), and the multiple of p is picked by reading all sixteen.
 fn edMul(p: *Ed448Point, k: *u8, nbytes: usize, out: *Ed448Point) {
-    local multiples: [u32; 896] = [0; 896]                      // 0 p to 15 p, 56 limbs each: x, y, z, t
+    local multiples: [u64; 448] = [0; 448]                      // 0 p to 15 p, 28 limbs each: x, y, z, t
     local acc: Ed448Point = Ed448Point { }
     local tmp: Ed448Point = Ed448Point { }
     edIdentity(&acc)
-    for i in 0 as usize..16 {
-        bnCopy(&multiples[i * 56], &acc as *u32, 56)
+    for i in 0..16 as usize {
+        bnCopy(&multiples[i * 28], &acc as *u64, 28)
         edAdd(&acc, p, &tmp)
         acc = tmp
     }
@@ -181,12 +141,12 @@ fn edMul(p: *Ed448Point, k: *u8, nbytes: usize, out: *Ed448Point) {
     local group: usize = nbytes * 2
     while group > 0 {
         group--
-        for i in 0..4 {
+        for _ in 0..4 {
             edAdd(&acc, &acc, &tmp)
             acc = tmp
         }
         local digit = (k[group / 2] >> ((group % 2) * 4) as u8) & 15
-        bnPick(&term as *u32, &multiples[0], 16, digit as u32, 56)
+        pick(&term as *u64, &multiples[0], 16, digit as u64, 28)
         edAdd(&acc, &term, &tmp)
         acc = tmp
     }
@@ -195,61 +155,59 @@ fn edMul(p: *Ed448Point, k: *u8, nbytes: usize, out: *Ed448Point) {
 
 /// The 57-byte encoding of the point `p` (RFC 8032 section 5.2.2): affine y, then the sign of x in bit 7 of byte 56.
 fn encodePoint(p: *Ed448Point, out: *u8) {
-    local zi: [u32; 14] = [0; 14]
+    local zi: [u64; 7] = [0; 7]
     feInv(&p.z[0], &zi[0])
-    local x: [u32; 14] = [0; 14]
-    local y: [u32; 14] = [0; 14]
+    local x: [u64; 7] = [0; 7]
+    local y: [u64; 7] = [0; 7]
     feMul(&p.x[0], &zi[0], &x[0])
     feMul(&p.y[0], &zi[0], &y[0])
-    local xp: [u32; 14] = [0; 14]
+    local xp: [u64; 7] = [0; 7]
     montFrom(&ed448F, &xp[0], &x[0])
-    local yp: [u32; 14] = [0; 14]
+    local yp: [u64; 7] = [0; 7]
     montFrom(&ed448F, &yp[0], &y[0])
-    limbsToLe(&yp[0], 14, out, 56)
+    bnToLittle(&yp[0], 7, out, 56)
     out[56] = ((xp[0] & 1) as u8) << 7
 }
 
 /// Decodes a 57-byte point (RFC 8032 section 5.2.3). False when y is not canonical, or x cannot be recovered.
 fn decodePoint(bytes: *u8, p: *Ed448Point) -> bool {
-    local yp: [u32; 14] = [0; 14]
-    leToLimbs(bytes, 56, &yp[0], 14)
-    local sign: u32 = (bytes[56] >> 7) as u32
-    local pl: [u32; 14] = [0; 14]
-    hexToLimbs(ED448_P, &pl[0], 14)
-    if bnCmp(&yp[0], &pl[0], 14) >= 0 { return false }
-    local y: [u32; 14] = [0; 14]
+    local yp: [u64; 7] = [0; 7]
+    bnFromLittle(&yp[0], 7, bytes, 56)
+    local sign = (bytes[56] >> 7) as u64
+    if bnCmp(&yp[0], &ed448F.m[0], 7) >= 0 { return false }
+    local y: [u64; 7] = [0; 7]
     montTo(&ed448F, &y[0], &yp[0])
-    local y2: [u32; 14] = [0; 14]
-    local one: [u32; 14] = [0; 14]
-    bnCopy(&one[0], &ed448F.one[0], 14)
+    local y2: [u64; 7] = [0; 7]
+    local one: [u64; 7] = [0; 7]
+    bnCopy(&one[0], &ed448F.one[0], 7)
     feMul(&y[0], &y[0], &y2[0])
-    local u: [u32; 14] = [0; 14]
-    local v: [u32; 14] = [0; 14]
-    local dy2: [u32; 14] = [0; 14]
+    local u: [u64; 7] = [0; 7]
+    local v: [u64; 7] = [0; 7]
+    local dy2: [u64; 7] = [0; 7]
     feSub(&y2[0], &one[0], &u[0])
     feMul(&ed448D[0], &y2[0], &dy2[0])
     feSub(&dy2[0], &one[0], &v[0])
     if feIsZero(&v[0]) { return false }
-    local vinv: [u32; 14] = [0; 14]
+    local vinv: [u64; 7] = [0; 7]
     feInv(&v[0], &vinv[0])
-    local x2: [u32; 14] = [0; 14]
+    local x2: [u64; 7] = [0; 7]
     feMul(&u[0], &vinv[0], &x2[0])
-    local x: [u32; 14] = [0; 14]
-    montPow(&ed448F, &x[0], &x2[0], &ed448Sqrt[0], 14)
-    local check: [u32; 14] = [0; 14]
+    local x: [u64; 7] = [0; 7]
+    montPowPublic(&ed448F, &x[0], &x2[0], &ed448Sqrt[0], 7)
+    local check: [u64; 7] = [0; 7]
     feMul(&x[0], &x[0], &check[0])
-    if bnCmp(&check[0], &x2[0], 14) != 0 { return false }
-    local xp: [u32; 14] = [0; 14]
+    if bnCmp(&check[0], &x2[0], 7) != 0 { return false }
+    local xp: [u64; 7] = [0; 7]
     montFrom(&ed448F, &xp[0], &x[0])
     if feIsZero(&x[0]) && sign != 0 { return false }
     if (xp[0] & 1) != sign {
-        local zero: [u32; 14] = [0; 14]
+        local zero: [u64; 7] = [0; 7]
         fromSmall(0, &zero[0])
         feSub(&zero[0], &x[0], &x[0])
     }
-    bnCopy(&p.x[0], &x[0], 14)
-    bnCopy(&p.y[0], &y[0], 14)
-    bnCopy(&p.z[0], &one[0], 14)
+    bnCopy(&p.x[0], &x[0], 7)
+    bnCopy(&p.y[0], &y[0], 7)
+    bnCopy(&p.z[0], &one[0], 7)
     feMul(&x[0], &y[0], &p.t[0])
     return true
 }
@@ -267,8 +225,8 @@ fn dom4(out: *u8) -> usize {
     return 10
 }
 
-/// The SHAKE256 of the concatenation `dom4 || parts` (114 output bytes), reduced modulo L into `k` (14 limbs).
-fn hashToScalar(a: *u8, an: usize, b: *u8, bn: usize, c: *u8, cn: usize, k: *u32) {
+/// The SHAKE256 of the concatenation `dom4 || parts` (114 output bytes), reduced modulo L into `k` (7 limbs).
+fn hashToScalar(a: *u8, an: usize, b: *u8, bn: usize, c: *u8, cn: usize, k: *u64) {
     local total: usize = 10 + an + bn + cn
     local buf: *u8 = currentAllocator.alloc(total, 1) as *u8
     if buf == nil { panic("ed448: out of memory") }
@@ -293,9 +251,9 @@ fn hashToScalar(a: *u8, an: usize, b: *u8, bn: usize, c: *u8, cn: usize, k: *u32
     local digest: [u8; 114] = [0; 114]
     shake256(buf, total, &digest[0], 114)
     currentAllocator.free(buf as *void)
-    local wide: [u32; 30] = [0; 30]
-    leToLimbs(&digest[0], 114, &wide[0], 30)
-    bnMod(k, &wide[0], 30, &ed448L.m[0], 14)
+    local wide: [u64; 15] = [0; 15]
+    bnFromLittle(&wide[0], 15, &digest[0], 114)
+    montMod(&ed448L, k, &wide[0], 15)
 }
 
 /// The clamped secret scalar of a seed (RFC 8032 section 5.2.5): the first 57 bytes of SHAKE256(seed), with the two low bits of
@@ -335,24 +293,24 @@ export fn ed448Sign(seed: *u8, msg: *u8, mlen: usize, sig: *u8) {
     edMul(&ed448Base, &a[0], 57, &A)
     encodePoint(&A, &pk[0])
     // r = H(dom4 || prefix || M) mod L, R = r B
-    local r: [u32; 14] = [0; 14]
+    local r: [u64; 7] = [0; 7]
     hashToScalar(&h[57], 57, msg, mlen, msg, 0, &r[0])
     local rBytes: [u8; 56] = [0; 56]
-    limbsToLe(&r[0], 14, &rBytes[0], 56)
+    bnToLittle(&r[0], 7, &rBytes[0], 56)
     local R: Ed448Point = Ed448Point { }
     edMul(&ed448Base, &rBytes[0], 56, &R)
     encodePoint(&R, sig)
     // k = H(dom4 || R || A || M) mod L, S = (r + k a) mod L
-    local k: [u32; 14] = [0; 14]
+    local k: [u64; 7] = [0; 7]
     hashToScalar(sig, 57, &pk[0], 57, msg, mlen, &k[0])
-    local wide: [u32; 14] = [0; 14]
-    leToLimbs(&a[0], 56, &wide[0], 14)
-    local S: [u32; 14] = [0; 14]
-    bnMod(&S[0], &wide[0], 14, &ed448L.m[0], 14)
+    local wide: [u64; 7] = [0; 7]
+    bnFromLittle(&wide[0], 7, &a[0], 56)
+    local S: [u64; 7] = [0; 7]
+    montMod(&ed448L, &S[0], &wide[0], 7)
     montTo(&ed448L, &S[0], &S[0])
     montMul(&ed448L, &S[0], &S[0], &k[0])
     modAdd(&ed448L, &S[0], &S[0], &r[0])
-    limbsToLe(&S[0], 14, &sig[57], 56)
+    bnToLittle(&S[0], 7, &sig[57], 56)
     sig[113] = 0
 }
 
@@ -365,15 +323,15 @@ export fn ed448Verify(pk: *u8, msg: *u8, mlen: usize, sig: *u8) -> bool {
     local R: Ed448Point = Ed448Point { }
     if !decodePoint(sig, &R) { return false }
     if sig[113] != 0 { return false }
-    local S: [u32; 14] = [0; 14]
-    leToLimbs(&sig[57], 56, &S[0], 14)
-    if bnCmp(&S[0], &ed448L.m[0], 14) >= 0 { return false }
-    local k: [u32; 14] = [0; 14]
+    local S: [u64; 7] = [0; 7]
+    bnFromLittle(&S[0], 7, &sig[57], 56)
+    if bnCmp(&S[0], &ed448L.m[0], 7) >= 0 { return false }
+    local k: [u64; 7] = [0; 7]
     hashToScalar(sig, 57, pk, 57, msg, mlen, &k[0])
     local sBytes: [u8; 56] = [0; 56]
-    limbsToLe(&S[0], 14, &sBytes[0], 56)
+    bnToLittle(&S[0], 7, &sBytes[0], 56)
     local kBytes: [u8; 56] = [0; 56]
-    limbsToLe(&k[0], 14, &kBytes[0], 56)
+    bnToLittle(&k[0], 7, &kBytes[0], 56)
     local lhs: Ed448Point = Ed448Point { }
     edMul(&ed448Base, &sBytes[0], 56, &lhs)
     local kA: Ed448Point = Ed448Point { }

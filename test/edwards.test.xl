@@ -1,8 +1,9 @@
 // Ed25519, Ed448 and X448 with the seed 00 01 02...: the keys and the signatures of "abc" are those OpenSSL 4.1.1 makes.
+// Then the vectors of the RFCs, and what a verifier has to refuse.
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
 from "../src/ct" import constantTimeEq
 from "../src/kex/x448" import x448, x448Base
-from "../src/sig/ed25519" import ed25519PublicKey, ed25519Sign, ed25519Verify
+from "../src/sig/ed25519" import Ed25519Key, ed25519KeyInit, ed25519SignWith, ed25519PublicKey, ed25519Sign, ed25519Verify
 from "../src/sig/ed448" import ed448PublicKey, ed448Sign, ed448Verify
 from "std/encoding/hex" import hexDecode
 
@@ -58,11 +59,108 @@ fn curve448(t: *T) {
     expect(t, constantTimeEq(&one[0], &other[0], 56), "the same secret on both sides")
 }
 
+// Seed, public key, message and signature: RFC 8032 section 7.1, tests 1, 2, 3 and SHA(abc).
+const RFC8032: [str; 16] = [
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "",
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+    "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    "72",
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+    "af82",
+    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42",
+    "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+    "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704"
+]
+
+fn ed25519Rfc(t: *T) {
+    for i in 0..4 as usize {
+        local seed: [u8; 32] = [0; 32]
+        local message: [u8; 64] = [0; 64]
+        local pk: [u8; 32] = [0; 32]
+        local sig: [u8; 64] = [0; 64]
+        local text = RFC8032[4 * i + 2]
+        hexDecode(RFC8032[4 * i].ptr, 64, &seed[0])
+        hexDecode(text.ptr, text.len, &message[0])
+        ed25519PublicKey(&seed[0], &pk[0])
+        is(t, &pk[0], RFC8032[4 * i + 1], "key")
+        ed25519Sign(&seed[0], &message[0], text.len / 2, &sig[0])
+        is(t, &sig[0], RFC8032[4 * i + 3], "signature")
+        local key: Ed25519Key = Ed25519Key { }
+        ed25519KeyInit(&key, &seed[0])
+        for round in 0..2 {
+            ed25519SignWith(&key, &message[0], text.len / 2, &sig[0])
+            is(t, &sig[0], RFC8032[4 * i + 3], "signature of a prepared key")
+        }
+        expect(t, ed25519Verify(&pk[0], &message[0], text.len / 2, &sig[0]), "verifies")
+    }
+}
+
+/// Section 5.1.7 and 5.1.3: what has to be refused, whatever the message is.
+fn ed25519Refused(t: *T) {
+    local seed: [u8; 32] = [7; 32]
+    local pk: [u8; 32] = [0; 32]
+    local sig: [u8; 64] = [0; 64]
+    ed25519PublicKey(&seed[0], &pk[0])
+    ed25519Sign(&seed[0], "abc", 3, &sig[0])
+    // S + L is the same scalar, and a second signature if it were taken.
+    local order: [u8; 32] = [0; 32]
+    hexDecode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010".ptr, 64, &order[0])
+    local other = sig
+    local carry: u32 = 0
+    for i in 0..32 as usize {
+        carry += other[32 + i] as u32 + order[i] as u32
+        other[32 + i] = carry as u8
+        carry >>= 8
+    }
+    expect(t, !ed25519Verify(&pk[0], "abc", 3, &other[0]), "S + L")
+    // The point 0, with a signature that satisfies the equation for every message: R = 0 and S = 0. Only its one encoding is taken.
+    local zero: [u8; 64] = [0; 64]
+    zero[0] = 1
+    local key: [u8; 32] = [0; 32]
+    key[0] = 1
+    expect(t, ed25519Verify(&key[0], "abc", 3, &zero[0]), "the point 0 is a point")
+    key[31] = 0x80
+    expect(t, !ed25519Verify(&key[0], "abc", 3, &zero[0]), "x = 0 with the sign of 1")
+    for i in 0..32 as usize { key[i] = 0xff }
+    key[31] = 0x7f
+    key[0] = 0xee
+    expect(t, !ed25519Verify(&key[0], "abc", 3, &zero[0]), "y = p + 1")
+    for i in 0..32 as usize { key[i] = 0 }
+    key[0] = 2
+    expect(t, !ed25519Verify(&key[0], "abc", 3, &zero[0]), "y = 2 is on no point")
+    zero[31] = 0x80
+    key[0] = 1
+    expect(t, !ed25519Verify(&key[0], "abc", 3, &zero[0]), "R with the sign of 1")
+}
+
+/// RFC 7748 section 5.2.
+fn curve448Rfc(t: *T) {
+    local k: [u8; 56] = [0; 56]
+    local u: [u8; 56] = [0; 56]
+    local out: [u8; 56] = [0; 56]
+    hexDecode("3d262fddf9ec8e88495266fea19a34d28882acef045104d0d1aae121700a779c984c24f8cdd78fbff44943eba368f54b29259a4f1c600ad3".ptr, 112, &k[0])
+    hexDecode("06fce640fa3487bfda5f6cf2d5263f8aad88334cbd07437f020f08f9814dc031ddbdc38c19c6da2583fa5429db94ada18aa7a7fb4ef8a086".ptr, 112, &u[0])
+    expect(t, x448(&out[0], &k[0], &u[0]), "a result")
+    is(t, &out[0], "ce3e4ff95a60dc6697da1db1d85e6afbdf79b50a2412d7546d5f239fe14fbaadeb445fc66a01b0779d98223961111e21766282f73dd96b6f", "X448")
+    local zero: [u8; 56] = [0; 56]
+    expect(t, !x448(&out[0], &k[0], &zero[0]), "u = 0 gives no secret")
+}
+
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
     test(&s, "Ed25519", ed25519)
+    test(&s, "Ed25519, RFC 8032", ed25519Rfc)
+    test(&s, "Ed25519, refused input", ed25519Refused)
     test(&s, "Ed448", ed448)
     test(&s, "X448", curve448)
+    test(&s, "X448, RFC 7748", curve448Rfc)
     return suiteRun(&s)
 }

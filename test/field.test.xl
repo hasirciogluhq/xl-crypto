@@ -1,0 +1,294 @@
+// The arithmetic of src/field/limbs.xl and src/bignum.xl against the way it is done on paper: products digit by digit in base 2^32, and a
+// remainder bit by bit. Numbers without a pattern, and those at the edges: 0, 1, m - 1, all ones.
+from "../src/field/limbs" import product, square, sum, difference, pick
+from "../src/field/limbs" import product25519, square25519, sum25519, difference25519
+from "../src/bignum" import Mont, montInit, montMul, montSquare, montTo, montFrom, montPow, montPowPublic, montInverse, montMod
+from "../src/bignum" import bnCmp, bnZero, bnCopy, bnEqual, bnBitsAt, bnFromBytes, bnToBytes, bnIsZero
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
+
+global state: u64 = 0x9e3779b97f4a7c15
+
+/// The next number of a xorshift generator: the same ones in every run.
+fn next() -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state
+}
+
+/// A number of n limbs: at first the edges, then limbs that are all zeros or ones here and there, then any.
+fn sample(r: *u64, n: usize, round: usize) {
+    for i in 0..n {
+        r[i] = next()
+        if round == 0 { r[i] = 0 }
+        if round == 1 { r[i] = i == 0 ? 1 : 0 }
+        if round == 2 { r[i] = 0xffffffffffffffff }
+        if round > 2 && round % 3 == 0 { r[i] = next() % 2 == 0 ? 0 : 0xffffffffffffffff }
+    }
+}
+
+fn below(r: *u64, m: *u64, n: usize, round: usize) {
+    sample(r, n, round)
+    paperRest(r, r, n, m, n)
+}
+
+/// r[2n] = a * b
+fn paperProduct(r: *u64, a: *u64, b: *u64, n: usize) {
+    local digits: [u32; 256] = [0; 256]
+    local x = a as *u32
+    local y = b as *u32
+    for i in 0..2 * n {
+        local carry: u64 = 0
+        for j in 0..2 * n {
+            local s = digits[i + j] as u64 + x[i] as u64 * y[j] as u64 + carry
+            digits[i + j] = s as u32
+            carry = s >> 32
+        }
+        digits[i + 2 * n] = carry as u32
+    }
+    for i in 0..2 * n { r[i] = digits[2 * i] as u64 | (digits[2 * i + 1] as u64) << 32 }
+}
+
+/// r[n] = a[an] mod m
+fn paperRest(r: *u64, a: *u64, an: usize, m: *u64, n: usize) {
+    local rest: [u64; 65] = [0; 65]
+    local at = an * 64
+    while at > 0 {
+        at--
+        local bit = (a[at / 64] >> (at % 64) as u64) & 1
+        for i in 0..n + 1 {
+            local out = rest[i] >> 63
+            rest[i] = rest[i] << 1 | bit
+            bit = out
+        }
+        local above = rest[n] != 0
+        if above || bnCmp(&rest[0], m, n) >= 0 {
+            local borrow: u64 = 0
+            for i in 0..n {
+                local take = __builtin_wrappingAdd(m[i], borrow)
+                borrow = (take < borrow || rest[i] < take) as u64
+                rest[i] = __builtin_wrappingSub(rest[i], take)
+            }
+            rest[n] -= borrow
+        }
+    }
+    bnCopy(r, &rest[0], n)
+}
+
+const SIZES: [usize; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 24, 32]
+
+fn products(t: *T) {
+    local a: [u64; 64] = [0; 64]
+    local b: [u64; 64] = [0; 64]
+    local got: [u64; 128] = [0; 128]
+    local want: [u64; 128] = [0; 128]
+    for n in SIZES {
+        for round in 0..24 as usize {
+            sample(&a[0], *n, round)
+            sample(&b[0], *n, round / 2)
+            product(&got[0], &a[0], &b[0], *n)
+            paperProduct(&want[0], &a[0], &b[0], *n)
+            expect(t, bnEqual(&got[0], &want[0], 2 * *n), "product")
+            square(&got[0], &a[0], *n)
+            paperProduct(&want[0], &a[0], &a[0], *n)
+            expect(t, bnEqual(&got[0], &want[0], 2 * *n), "square")
+        }
+    }
+}
+
+/// All operations of a context for the modulus m.
+fn modulus(t: *T, m: *u64, n: usize, rounds: usize) {
+    local c: Mont = Mont { }
+    montInit(&c, m, n)
+    local a: [u64; 64] = [0; 64]
+    local b: [u64; 64] = [0; 64]
+    local am: [u64; 64] = [0; 64]
+    local bm: [u64; 64] = [0; 64]
+    local got: [u64; 64] = [0; 64]
+    local want: [u64; 64] = [0; 64]
+    local wide: [u64; 128] = [0; 128]
+    for round in 0..rounds {
+        below(&a[0], m, n, round)
+        below(&b[0], m, n, round / 3)
+        if round == 3 { difference(&a[0], &wide[0], &b[0], m, n) }
+        bnZero(&wide[0], 128)
+        montTo(&c, &am[0], &a[0])
+        montTo(&c, &bm[0], &b[0])
+        montFrom(&c, &got[0], &am[0])
+        expect(t, bnEqual(&got[0], &a[0], n), "there and back")
+
+        montMul(&c, &got[0], &am[0], &bm[0])
+        montFrom(&c, &got[0], &got[0])
+        paperProduct(&wide[0], &a[0], &b[0], n)
+        paperRest(&want[0], &wide[0], 2 * n, m, n)
+        expect(t, bnEqual(&got[0], &want[0], n), "montMul")
+        montSquare(&c, &got[0], &am[0])
+        montFrom(&c, &got[0], &got[0])
+        paperProduct(&wide[0], &a[0], &a[0], n)
+        paperRest(&want[0], &wide[0], 2 * n, m, n)
+        expect(t, bnEqual(&got[0], &want[0], n), "montSquare")
+
+        bnZero(&wide[0], 128)
+        sum(&got[0], &a[0], &b[0], m, n)
+        for i in 0..n {
+            local s = __builtin_wrappingAdd(a[i], b[i])
+            local over = s < a[i]
+            wide[i] = __builtin_wrappingAdd(wide[i], s)
+            if over || wide[i] < s { wide[i + 1]++ }
+        }
+        paperRest(&want[0], &wide[0], n + 1, m, n)
+        expect(t, bnEqual(&got[0], &want[0], n), "sum")
+        difference(&got[0], &got[0], &b[0], m, n)
+        expect(t, bnEqual(&got[0], &a[0], n), "difference")
+    }
+}
+
+/// The number 2^64n - less, or for `less` 0 one with random limbs, odd.
+fn shaped(m: *u64, n: usize, less: u64) {
+    for i in 0..n { m[i] = less == 0 ? next() : 0xffffffffffffffff }
+    if less != 0 { m[0] = __builtin_wrappingSub(0, less) }
+    m[0] |= 1
+}
+
+fn moduli(t: *T) {
+    local m: [u64; 64] = [0; 64]
+    for n in SIZES {
+        local rounds: usize = *n > 9 ? 5 : 20
+        shaped(&m[0], *n, 0)
+        modulus(t, &m[0], *n, rounds)
+        shaped(&m[0], *n, 1)
+        modulus(t, &m[0], *n, rounds)
+        // A small one: the upper limbs are 0.
+        bnZero(&m[0], *n)
+        m[0] = 1000003
+        modulus(t, &m[0], *n, 4)
+    }
+    // The primes with a reduction of their own.
+    local p256: [u64; 4] = [0xffffffffffffffff, 0xffffffff, 0, 0xffffffff00000001]
+    modulus(t, &p256[0], 4, 300)
+    shaped(&m[0], 9, 1)
+    m[8] = 0x1ff
+    modulus(t, &m[0], 9, 300)
+}
+
+/// Numbers mod 2^255 - 19 are any below 2^256; every result is right mod the prime.
+fn field25519(t: *T) {
+    local p: [u64; 4] = [0xffffffffffffffed, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff]
+    local a: [u64; 4] = [0; 4]
+    local b: [u64; 4] = [0; 4]
+    local got: [u64; 4] = [0; 4]
+    local want: [u64; 4] = [0; 4]
+    local wide: [u64; 8] = [0; 8]
+    for round in 0..400 as usize {
+        sample(&a[0], 4, round % 40)
+        sample(&b[0], 4, round / 40 + round % 3)
+        product25519(&got[0], &a[0], &b[0])
+        paperRest(&got[0], &got[0], 4, &p[0], 4)
+        paperProduct(&wide[0], &a[0], &b[0], 4)
+        paperRest(&want[0], &wide[0], 8, &p[0], 4)
+        expect(t, bnEqual(&got[0], &want[0], 4), "product")
+        square25519(&got[0], &a[0])
+        paperRest(&got[0], &got[0], 4, &p[0], 4)
+        paperProduct(&wide[0], &a[0], &a[0], 4)
+        paperRest(&want[0], &wide[0], 8, &p[0], 4)
+        expect(t, bnEqual(&got[0], &want[0], 4), "square")
+
+        sum25519(&got[0], &a[0], &b[0])
+        paperRest(&got[0], &got[0], 4, &p[0], 4)
+        paperRest(&wide[0], &a[0], 4, &p[0], 4)
+        paperRest(&want[0], &b[0], 4, &p[0], 4)
+        sum(&want[0], &want[0], &wide[0], &p[0], 4)
+        expect(t, bnEqual(&got[0], &want[0], 4), "sum")
+        difference25519(&got[0], &a[0], &b[0])
+        sum25519(&got[0], &got[0], &b[0])
+        paperRest(&got[0], &got[0], 4, &p[0], 4)
+        expect(t, bnEqual(&got[0], &wide[0], 4), "difference")
+    }
+}
+
+/// Powers against repeated products, and the inverse against its definition.
+fn powers(t: *T) {
+    local m: [u64; 4] = [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000]
+    local c: Mont = Mont { }
+    montInit(&c, &m[0], 4)
+    local base: [u64; 4] = [3, 5, 7, 11]
+    local want: [u64; 4] = [0; 4]
+    local got: [u64; 4] = [0; 4]
+    bnCopy(&want[0], &c.one[0], 4)
+    for e in 0..70 as u64 {
+        local exponent: [u64; 2] = [e, 0]
+        montPow(&c, &got[0], &base[0], &exponent[0], 2)
+        expect(t, bnEqual(&got[0], &want[0], 4), "montPow")
+        montPowPublic(&c, &got[0], &base[0], &exponent[0], 2)
+        expect(t, bnEqual(&got[0], &want[0], 4), "montPowPublic")
+        montMul(&c, &want[0], &want[0], &base[0])
+    }
+    for round in 0..10 {
+        local e: [u64; 5] = [next(), next(), 0, next(), next() >> 30]
+        montPow(&c, &want[0], &base[0], &e[0], 5)
+        montPowPublic(&c, &got[0], &base[0], &e[0], 5)
+        expect(t, bnEqual(&got[0], &want[0], 4), "both ways")
+        montInverse(&c, &got[0], &want[0])
+        montMul(&c, &got[0], &got[0], &want[0])
+        expect(t, bnEqual(&got[0], &c.one[0], 4), "inverse")
+        bnCopy(&base[0], &want[0], 4)
+    }
+    bnZero(&want[0], 4)
+    montInverse(&c, &got[0], &want[0])
+    expect(t, bnIsZero(&got[0], 4), "0 has none")
+}
+
+fn rests(t: *T) {
+    local m: [u64; 7] = [0; 7]
+    local a: [u64; 16] = [0; 16]
+    local got: [u64; 7] = [0; 7]
+    local want: [u64; 7] = [0; 7]
+    local c: Mont = Mont { }
+    for round in 0..40 as usize {
+        local n = 1 + round % 7
+        shaped(&m[0], n, 0)
+        if round % 4 == 0 { m[n - 1] >>= 20 }
+        m[0] |= 1
+        montInit(&c, &m[0], n)
+        for an in 0..16 as usize {
+            sample(&a[0], 16, round % 10)
+            montMod(&c, &got[0], &a[0], an)
+            paperRest(&want[0], &a[0], an, &m[0], n)
+            expect(t, bnEqual(&got[0], &want[0], n), "rest")
+        }
+    }
+}
+
+fn smallThings(t: *T) {
+    local e: [u64; 2] = [0x8000000000000001, 0x3]
+    expect(t, bnBitsAt(&e[0], 2, 63, 5) == 7 && bnBitsAt(&e[0], 2, 0, 5) == 1 && bnBitsAt(&e[0], 2, 126, 5) == 0
+        && bnBitsAt(&e[0], 2, 128, 5) == 0, "bits over the end of a limb")
+    local table: [u64; 6] = [1, 2, 3, 4, 5, 6]
+    local got: [u64; 2] = [0; 2]
+    pick(&got[0], &table[0], 3, 2, 2)
+    expect(t, got[0] == 5 && got[1] == 6, "the last entry")
+    pick(&got[0], &table[0], 3, 3, 2)
+    expect(t, got[0] == 0 && got[1] == 0, "no entry")
+    local bytes: [u8; 17] = [0; 17]
+    for i in 0..17 as usize { bytes[i] = i as u8 }
+    expect(t, bnFromBytes(&got[0], 2, &bytes[0], 17) && got[0] == 0x090a0b0c0d0e0f10 && got[1] == 0x0102030405060708, "bytes")
+    local back: [u8; 17] = [9; 17]
+    bnToBytes(&got[0], 2, &back[0], 17)
+    local same = true
+    for i in 0..17 as usize { if back[i] != bytes[i] { same = false } }
+    expect(t, same, "and back")
+    bytes[0] = 1
+    expect(t, !bnFromBytes(&got[0], 2, &bytes[0], 17), "one byte too many")
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { }
+    suiteInit(&s)
+    test(&s, "products and squares", products)
+    test(&s, "arithmetic modulo m", moduli)
+    test(&s, "arithmetic modulo 2^255 - 19", field25519)
+    test(&s, "powers and inverses", powers)
+    test(&s, "remainders of long numbers", rests)
+    test(&s, "bits, picks and bytes", smallThings)
+    return suiteRun(&s)
+}

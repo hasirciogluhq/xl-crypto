@@ -8,7 +8,7 @@ from "../ct" import secureZero
 /// order, and whoever calls must not use the result (RFC 7748 section 6.1).
 export fn x25519(out: *u8, scalar: *u8, u: *u8) -> bool {
     local k: [u8; 32] = [0; 32]
-    for i in 0 as usize..32 { k[i] = scalar[i] }
+    for i in 0..32 as usize { k[i] = scalar[i] }
     k[0] &= 248
     k[31] = (k[31] & 127) | 64
 
@@ -32,10 +32,10 @@ export fn x25519(out: *u8, scalar: *u8, u: *u8) -> bool {
     local e: Field25519 = Field25519 { }
     local c: Field25519 = Field25519 { }
     local d: Field25519 = Field25519 { }
-    local swap: u32 = 0
+    local swap: u64 = 0
     local t = 254
     while t >= 0 {
-        local bit = ((k[t / 8] >> (t % 8) as u8) & 1) as u32
+        local bit = ((k[t / 8] >> (t % 8) as u8) & 1) as u64
         fieldSwap(swap ^ bit, &x2, &x3)
         fieldSwap(swap ^ bit, &z2, &z3)
         swap = bit
@@ -65,11 +65,11 @@ export fn x25519(out: *u8, scalar: *u8, u: *u8) -> bool {
     fieldMul(&x2, &x2, &z2)
     fieldToBytes(out, &x2)
     secureZero(&k[0], 32)
-    secureZero(&x3 as *u8, 80)
-    secureZero(&z3 as *u8, 80)
+    secureZero(&x3 as *u8, 32)
+    secureZero(&z3 as *u8, 32)
 
     local any: u8 = 0
-    for i in 0 as usize..32 { any |= out[i] }
+    for i in 0..32 as usize { any |= out[i] }
     return any != 0
 }
 

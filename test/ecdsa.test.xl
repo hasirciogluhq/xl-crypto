@@ -1,43 +1,368 @@
-// ECDSA P-256 verification, RFC 6979 A.2.5 vector (message "sample", SHA-256).
-from "../src/sig/ecdsa" import ecdsaVerify
-from "../src/hash/sha256" import sha256
+// ECDSA and ECDH on all four curves: the signatures of RFC 6979 appendix A.2 (https://www.rfc-editor.org/rfc/rfc6979#appendix-A.2), keys,
+// secrets and signatures that OpenSSL made, the group law where the formulas have their exceptions, and refused input.
+from "../src/sig/ecdsa" import ecdsaSign, ecdsaSignDeterministic, ecdsaVerify, ecdhPublicKey, ecdhShared, ecdsaKeypair
+from "../src/sig/ecdsa" import ECDSA_P256, ECDSA_P384, ECDSA_P521, ECDSA_SECP256K1
+from "../src/field/curve" import Curve, POINT, COORDINATE, curveP256, curveP384, curveP521, curveSecp256k1
+from "../src/field/curve" import multiply, multiplyBase, multiplyBoth, affine, isInfinity
+from "../src/field/digits" import sparseDigits
+from "../src/bignum" import bnEqual, bnSub, bnCopy, bnToBytes
+from "../src/field/limbs" import addCarry
+from "../src/hash/digest" import digest, digestLen, DIGEST_SHA256, DIGEST_SHA384, DIGEST_SHA512
 from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect
 
-fn hexVal(c: u8) -> u8 {
-    if c >= 97 { return c - 87 }
-    return c - 48
+fn hexVal(c: u8) -> u8 { return c >= b'a' ? c - b'a' + 10 : c - b'0' }
+
+fn unhex(text: str, out: *u8) {
+    for i in 0..text.len / 2 { out[i] = hexVal(text[2 * i]) * 16 + hexVal(text[2 * i + 1]) }
 }
 
-fn unhex(hex: *u8, out: *u8, n: usize) {
-    local i: usize = 0
-    while i < n {
-        out[i] = hexVal(hex[i * 2]) * 16 + hexVal(hex[i * 2 + 1])
-        i = i + 1
+fn same(a: *u8, text: str) -> bool {
+    local want: [u8; 66] = [0; 66]
+    unhex(text, &want[0])
+    for i in 0..text.len / 2 { if a[i] != want[i] { return false } }
+    return true
+}
+
+/// The public key of d, and the secret that d shares with the peer.
+fn known(t: *T, curve: i32, peerX: str, peerY: str, d: str, x: str, y: str, secret: str) {
+    local key: [u8; 66] = [0; 66]
+    local a: [u8; 66] = [0; 66]
+    local b: [u8; 66] = [0; 66]
+    unhex(d, &key[0])
+    expect(t, ecdhPublicKey(curve, &key[0], &a[0], &b[0]) && same(&a[0], x) && same(&b[0], y), "public key")
+    unhex(peerX, &a[0])
+    unhex(peerY, &b[0])
+    expect(t, ecdhShared(curve, &key[0], &a[0], &b[0], &a[0]) && same(&a[0], secret), "shared secret")
+}
+
+/// A signature of OpenSSL over the SHA-512 of "sample", and what has to be refused beside it.
+fn signedElsewhere(t: *T, curve: i32, x: str, y: str, r: str, s: str) {
+    local size = x.len / 2
+    local qx: [u8; 66] = [0; 66]
+    local qy: [u8; 66] = [0; 66]
+    local a: [u8; 66] = [0; 66]
+    local b: [u8; 66] = [0; 66]
+    local h: [u8; 64] = [0; 64]
+    unhex(x, &qx[0])
+    unhex(y, &qy[0])
+    unhex(r, &a[0])
+    unhex(s, &b[0])
+    digest(DIGEST_SHA512, "sample", 6, &h[0])
+    expect(t, ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "a signature of OpenSSL")
+    h[0] ^= 1
+    expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "another hash")
+    h[0] ^= 1
+    for part in [&a[0], &b[0], &qx[0], &qy[0]] {
+        local whole: [u8; 66] = [0; 66]
+        local p = *part
+        for i in 0..size { whole[i] = p[i] }
+        p[size - 1] ^= 1
+        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "one bit changed")
+        for i in 0..size { p[i] = 0 }
+        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "0")
+        local c = curveOf(curve)
+        local limit = p == &a[0] || p == &b[0] ? &c.order.m[0] : &c.field.m[0]
+        bnToBytes(limit, c.n, p, size)
+        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "the order or the prime")
+        for i in 0..size { p[i] = 0xff }
+        expect(t, !ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "all ones")
+        for i in 0..size { p[i] = whole[i] }
     }
+    expect(t, ecdsaVerify(curve, &qx[0], &qy[0], &h[0], 64, &a[0], &b[0]), "and right again")
+}
+
+fn deterministic(t: *T, curve: i32, d: str, alg: i32, message: str, r: str, s: str) {
+    local key: [u8; 66] = [0; 66]
+    local h: [u8; 64] = [0; 64]
+    local a: [u8; 66] = [0; 66]
+    local b: [u8; 66] = [0; 66]
+    local x: [u8; 66] = [0; 66]
+    local y: [u8; 66] = [0; 66]
+    unhex(d, &key[0])
+    digest(alg, &message[0], message.len, &h[0])
+    expect(t, ecdsaSignDeterministic(curve, &key[0], alg, &h[0], &a[0], &b[0]) && same(&a[0], r) && same(&b[0], s), "RFC 6979")
+    ecdhPublicKey(curve, &key[0], &x[0], &y[0])
+    expect(t, ecdsaVerify(curve, &x[0], &y[0], &h[0], digestLen(alg), &a[0], &b[0]), "and it holds")
+}
+
+fn curveOf(id: i32) -> *Curve {
+    if id == ECDSA_P256 { return curveP256() }
+    if id == ECDSA_P384 { return curveP384() }
+    if id == ECDSA_P521 { return curveP521() }
+    return curveSecp256k1()
+}
+
+fn p256(t: *T) {
+    local peerX = "4ff80b33e889d1596efa3c92ee9f032c080d6cd308390751fd794bad499dd68b"
+    local peerY = "59e7541058835cbbc670c5bd44fea414116f56e8746864d491ea54739bc4bfab"
+    local x = "bda8fd3ef8343fd73f266f4fdbf3fbb45c2c459476659302a5bad27c598c276e"
+    local y = "47ce2255053fe2163bf5f8c42ecd29dea7eb2b18bc9883da3f06af4dfe070dea"
+    known(t, ECDSA_P256, peerX, peerY, "0000000000000000000000000000000000000000000000000000000000000002",
+        "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1",
+        "0f7a418ccf1b1d31cb235bae887adae8a79072a50f998b63d79984a27dfa6518")
+    known(t, ECDSA_P256, peerX, peerY, "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550",
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a",
+        "4ff80b33e889d1596efa3c92ee9f032c080d6cd308390751fd794bad499dd68b")
+    known(t, ECDSA_P256, peerX, peerY, "e368083226e911e23c9ef4fe791f4871d6abd5e7733f3cf4517472f1e7b10a6a",
+        x,
+        y,
+        "c6c5cc79c0d4cf435abc42637552295ca95d86b4307f29c1f4ffd221c24995ba")
+    local (r, s) = ("42feb058aa871fc8e3ec6cb12b3068f7518a0a0fb87778c2fac96a853cf76085",
+        "da3b32b0a17488fe6163e8857598855af6f953a7e6abf8f956a6f57abaca0d88")
+    signedElsewhere(t, ECDSA_P256, x, y, r, s)
+}
+
+fn p384(t: *T) {
+    local peerX = "5f6ce6095b33d420cfa9ed8af0f08b6d9a1ebfd6c03992a59baa4ebf9bfb7ca1e3c5b414e3c5e810978579e2d0c60385"
+    local peerY = "7abd76a29743a36457867307bcb3d2d3eced7660a3e386e5207dcc2ceb5021bbc5bc3d9202077756749d8b8ecc0f0a44"
+    local x = "cd653b74abc07c6a7bb8a4e81310b563f670bea6945e280c98b5ab300b49e3a6db9a62940da833d1e14d9791209eeaa1"
+    local y = "c0f64e19dbdfbfef3b3e7c972235d0f1d46c068ebb9a54dc564573895b2e5a941d7d28b00d4a4db052674277758286d9"
+    known(t, ECDSA_P384, peerX, peerY, "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002",
+        "08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e4fe0e86ebe0e64f85b96a9c75295df61",
+        "8e80f1fa5b1b3cedb7bfe8dffd6dba74b275d875bc6cc43e904e505f256ab4255ffd43e94d39e22d61501e700a940e80",
+        "d285d01ce8ceea66cdbac5eadd700a27a705d7744857299e6d9aead19fdfef80ca079b874ac0da57c3c81b28fae59cda")
+    known(t, ECDSA_P384, peerX, peerY, "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972",
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "c9e821b569d9d390a26167406d6d23d6070be242d765eb831625ceec4a0f473ef59f4e30e2817e6285bce2846f15f1a0",
+        "5f6ce6095b33d420cfa9ed8af0f08b6d9a1ebfd6c03992a59baa4ebf9bfb7ca1e3c5b414e3c5e810978579e2d0c60385")
+    known(t, ECDSA_P384, peerX, peerY, "033848e5ab1f6272263fb2bbdfb7d84c7684df428b44ba6553dd331217c462944a99ae5c54d43ec6d347570993e6f0e2",
+        x,
+        y,
+        "65721a8bbf8ae51bfaf8dfa9afdcfd24941463a18a3160e0fd91740646223b5ef11548e7ad498c7a049c0eddec98267d")
+    local (r, s) = ("e6418a2e7ae76b45c21009255fce6744685daa9ec30b3e8e7d69e3647e488c11de19db14abe771e1de9ce867119eddf3",
+        "af9500a0a32a4b6b83eef7751c914dbdb05747fe9aba9fa52993101be3add0ea8ae9fd516eb59005337f2d3613b204e7")
+    signedElsewhere(t, ECDSA_P384, x, y, r, s)
+}
+
+fn p521(t: *T) {
+    local peerX = "00041c71bdfe5a4b73af0c02187494009d928394fe921072fc89db0974286c67c7156b44c4538bf9d2f86347119452c6236c9617cbbb98d34610d5a79751a7e34013"
+    local peerY = "0070c85116421f1d92bc9f746a33e77d314bd67d9496f68ef1bd8d723cc532c0c2c5ecef24c66d0c8862eab1230d320139bc2031e01c7e3918d2e47c8cb2cf90bd3c"
+    local x = "0093984c399790d04d3ae5b2127660cc815078e6e5865b3a9c8c97095391dc977070760a4f3887826d4f69c5ffdca51f61f1096feeecdc6ce3b780dfbc64b588d910"
+    local y = "00e4fa0dcba9c124d5776a5317691432bbf9a98b14ba1c52200da14f64bcd601d8310351c5cac928284e89d73de32f2f449d7c182bfc6d19fdaa7ee412526a76202b"
+    known(t, ECDSA_P521, peerX, peerY, "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002",
+        "00433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d",
+        "00f4bb8cc7f86db26700a7f3eceeeed3f0b5c6b5107c4da97740ab21a29906c42dbbb3e377de9f251f6b93937fa99a3248f4eafcbe95edc0f4f71be356d661f41b02",
+        "01a96a2bbb5c4c2212746221ebad00d5e49bb43a2f5e6badd5f3700677cee5ad79ecaddf042a6ba64927ae645ed1430174613f762bc115e5a1a6019174912d4bb7cd")
+    known(t, ECDSA_P521, peerX, peerY, "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408",
+        "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+        "00e7c6d6958765c43ffba375a04bd382e426670abbb6a864bb97e85042e8d8c199d368118d66a10bd9bf3aaf46fec052f89ecac38f795d8d3dbf77416b89602e99af",
+        "00041c71bdfe5a4b73af0c02187494009d928394fe921072fc89db0974286c67c7156b44c4538bf9d2f86347119452c6236c9617cbbb98d34610d5a79751a7e34013")
+    known(t, ECDSA_P521, peerX, peerY, "007c7369662b44f4a62518ea47209f48a3de65b40f3f14d60325fbc615ba27b993d629199d7fef89d1e799a67a904220921dcf0aface3897ebd905ef931f43c26977",
+        x,
+        y,
+        "01e4c259ab372385560e785be34752bc4461c7bfb603d67c419e175e15dc72aa3633f73779409e1e9f31ce2c5434712eceaf60cfe3fcf7c801b30fa84f8dab037df0")
+    local (r, s) = ("000410b1fd6f902a1677f115f623912f06f90be81f8b603c89dfbe590dc9bb5e9cb93db356322e47d466d91d706670ce31be961ac0a9d22aac5ff5de5a33e1c53f12",
+        "007f2fb19b656d9099ff8f3bab42469dad07dbd71e31a3a5fce085e2bb44740e465b164ce69ab3c5eed7dd2ce2c058409c2fb1ef51655f71b4615ee05091e15b9b76")
+    signedElsewhere(t, ECDSA_P521, x, y, r, s)
+}
+
+fn secp256k1(t: *T) {
+    local peerX = "3563000787d80be74ebcb695913c7c52a154f45e22ab569b406814c1801b4f2e"
+    local peerY = "9371d04e76b7bd662d4a85576774f86cca66c4756ee477717b1c0ea72460b2c7"
+    local x = "c20210a1b87758e204df081110eb17628356fb8fb93521392bf430ad568cc8de"
+    local y = "4101e749649bf8b5e11b277a5e5f6b03502caaa18a37e2e1dce7b82555e16f81"
+    known(t, ECDSA_SECP256K1, peerX, peerY, "0000000000000000000000000000000000000000000000000000000000000002",
+        "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "1ae168fea63dc339a3c58419466ceaeef7f632653266d0e1236431a950cfe52a",
+        "7193e932054cf8d34a82997ed700e05e6d82fc33c1e1236fbec2f2099f0740b1")
+    known(t, ECDSA_SECP256K1, peerX, peerY, "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140",
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "b7c52588d95c3b9aa25b0403f1eef75702e84bb7597aabe663b82f6f04ef2777",
+        "3563000787d80be74ebcb695913c7c52a154f45e22ab569b406814c1801b4f2e")
+    known(t, ECDSA_SECP256K1, peerX, peerY, "1a346ec5856277ce292efc6aa15d13416c4c877f357fc1ff3f0766b248d50a13",
+        x,
+        y,
+        "c5726ccae784eae3009ffbd5292bbb4df641554b2b3a034c2a23d36f8f90ca6f")
+    local (r, s) = ("399498f018131ff6d680d697a4b2832c85d101dbb4cd5ca6752e42b607a11a19",
+        "2cd45254d522b8d37e132fb373588edf8e6f2fa0ea548418246e6d83403f7e50")
+    signedElsewhere(t, ECDSA_SECP256K1, x, y, r, s)
+}
+
+fn rfc6979(t: *T) {
+    local dP256 = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
+    deterministic(t, ECDSA_P256, dP256, DIGEST_SHA256, "sample",
+        "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
+        "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    deterministic(t, ECDSA_P256, dP256, DIGEST_SHA256, "test",
+        "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367",
+        "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+    deterministic(t, ECDSA_P256, dP256, DIGEST_SHA384, "sample",
+        "0eafea039b20e9b42309fb1d89e213057cbf973dc0cfc8f129edddc800ef7719",
+        "4861f0491e6998b9455193e34e7b0d284ddd7149a74b95b9261f13abde940954")
+    deterministic(t, ECDSA_P256, dP256, DIGEST_SHA384, "test",
+        "83910e8b48bb0c74244ebdf7f07a1c5413d61472bd941ef3920e623fbccebeb6",
+        "8ddbec54cf8cd5874883841d712142a56a8d0f218f5003cb0296b6b509619f2c")
+    deterministic(t, ECDSA_P256, dP256, DIGEST_SHA512, "sample",
+        "8496a60b5e9b47c825488827e0495b0e3fa109ec4568fd3f8d1097678eb97f00",
+        "2362ab1adbe2b8adf9cb9edab740ea6049c028114f2460f96554f61fae3302fe")
+    deterministic(t, ECDSA_P256, dP256, DIGEST_SHA512, "test",
+        "461d93f31b6540894788fd206c07cfa0cc35f46fa3c91816fff1040ad1581a04",
+        "39af9f15de0db8d97e72719c74820d304ce5226e32dedae67519e840d1194e55")
+    local dP384 = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+    deterministic(t, ECDSA_P384, dP384, DIGEST_SHA256, "sample",
+        "21b13d1e013c7fa1392d03c5f99af8b30c570c6f98d4ea8e354b63a21d3daa33bde1e888e63355d92fa2b3c36d8fb2cd",
+        "f3aa443fb107745bf4bd77cb3891674632068a10ca67e3d45db2266fa7d1feebefdc63eccd1ac42ec0cb8668a4fa0ab0")
+    deterministic(t, ECDSA_P384, dP384, DIGEST_SHA256, "test",
+        "6d6defac9ab64dabafe36c6bf510352a4cc27001263638e5b16d9bb51d451559f918eedaf2293be5b475cc8f0188636b",
+        "2d46f3becbcc523d5f1a1256bf0c9b024d879ba9e838144c8ba6baeb4b53b47d51ab373f9845c0514eefb14024787265")
+    deterministic(t, ECDSA_P384, dP384, DIGEST_SHA384, "sample",
+        "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46",
+        "99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8")
+    deterministic(t, ECDSA_P384, dP384, DIGEST_SHA384, "test",
+        "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023db",
+        "ddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5")
+    deterministic(t, ECDSA_P384, dP384, DIGEST_SHA512, "sample",
+        "ed0959d5880ab2d869ae7f6c2915c6d60f96507f9cb3e047c0046861da4a799cfe30f35cc900056d7c99cd7882433709",
+        "512c8cceee3890a84058ce1e22dbc2198f42323ce8aca9135329f03c068e5112dc7cc3ef3446defceb01a45c2667fdd5")
+    deterministic(t, ECDSA_P384, dP384, DIGEST_SHA512, "test",
+        "a0d5d090c9980faf3c2ce57b7ae951d31977dd11c775d314af55f76c676447d06fb6495cd21b4b6e340fc236584fb277",
+        "976984e59b4c77b0e8e4460dca3d9f20e07b9bb1f63beefaf576f6b2e8b224634a2092cd3792e0159ad9cee37659c736")
+    local dP521 = "00fad06daa62ba3b25d2fb40133da757205de67f5bb0018fee8c86e1b68c7e75caa896eb32f1f47c70855836a6d16fcc1466f6d8fbec67db89ec0c08b0e996b83538"
+    deterministic(t, ECDSA_P521, dP521, DIGEST_SHA256, "sample",
+        "01511bb4d675114fe266fc4372b87682baecc01d3cc62cf2303c92b3526012659d16876e25c7c1e57648f23b73564d67f61c6f14d527d54972810421e7d87589e1a7",
+        "004a171143a83163d6df460aaf61522695f207a58b95c0644d87e52aa1a347916e4f7a72930b1bc06dbe22ce3f58264afd23704cbb63b29b931f7de6c9d949a7ecfc")
+    deterministic(t, ECDSA_P521, dP521, DIGEST_SHA256, "test",
+        "000e871c4a14f993c6c7369501900c4bc1e9c7b0b4ba44e04868b30b41d8071042eb28c4c250411d0ce08cd197e4188ea4876f279f90b3d8d74a3c76e6f1e4656aa8",
+        "00cd52dbaa33b063c3a6cd8058a1fb0a46a4754b034fcc644766ca14da8ca5ca9fde00e88c1ad60ccba759025299079d7a427ec3cc5b619bfbc828e7769bcd694e86")
+    deterministic(t, ECDSA_P521, dP521, DIGEST_SHA384, "sample",
+        "01ea842a0e17d2de4f92c15315c63ddf72685c18195c2bb95e572b9c5136ca4b4b576ad712a52be9730627d16054ba40cc0b8d3ff035b12ae75168397f5d50c67451",
+        "01f21a3cee066e1961025fb048bd5fe2b7924d0cd797babe0a83b66f1e35eeaf5fde143fa85dc394a7dee766523393784484bdf3e00114a1c857cde1aa203db65d61")
+    deterministic(t, ECDSA_P521, dP521, DIGEST_SHA384, "test",
+        "014bee21a18b6d8b3c93fab08d43e739707953244fdbe924fa926d76669e7ac8c89df62ed8975c2d8397a65a49dcc09f6b0ac62272741924d479354d74ff6075578c",
+        "0133330865c067a0eaf72362a65e2d7bc4e461e8c8995c3b6226a21bd1aa78f0ed94fe536a0dca35534f0cd1510c41525d163fe9d74d134881e35141ed5e8e95b979")
+    deterministic(t, ECDSA_P521, dP521, DIGEST_SHA512, "sample",
+        "00c328fafcbd79dd77850370c46325d987cb525569fb63c5d3bc53950e6d4c5f174e25a1ee9017b5d450606add152b534931d7d4e8455cc91f9b15bf05ec36e377fa",
+        "00617cce7cf5064806c467f678d3b4080d6f1cc50af26ca209417308281b68af282623eaa63e5b5c0723d8b8c37ff0777b1a20f8ccb1dccc43997f1ee0e44da4a67a")
+    deterministic(t, ECDSA_P521, dP521, DIGEST_SHA512, "test",
+        "013e99020abf5cee7525d16b69b229652ab6bdf2affcaef38773b4b7d08725f10cdb93482fdcc54edcee91eca4166b2a7c6265ef0ce2bd7051b7cef945babd47ee6d",
+        "01fbd0013c674aa79cb39849527916ce301c66ea7ce8b80682786ad60f98f7e78a19ca69eff5c57400e3b3a0ad66ce0978214d13baf4e9ac60752f7b155e2de4dce3")
+}
+
+/// The number of small value `v`, or the order minus it when `down` is set.
+fn small(c: *Curve, r: *u64, v: u64, down: bool) {
+    local one: [u64; COORDINATE] = [0; COORDINATE]
+    one[0] = v
+    if down { bnSub(r, &c.order.m[0], &one[0], c.n) } else { bnCopy(r, &one[0], c.n) }
+}
+
+fn equalPoints(c: *Curve, p: *u64, q: *u64) -> bool {
+    if isInfinity(c, p) || isInfinity(c, q) { return isInfinity(c, p) && isInfinity(c, q) }
+    local a: [u64; POINT] = [0; POINT]
+    local b: [u64; POINT] = [0; POINT]
+    affine(c, p, &a[0], &a[c.n])
+    affine(c, q, &b[0], &b[c.n])
+    return bnEqual(&a[0], &b[0], 2 * c.n)
+}
+
+const SMALL: [u64; 11] = [0, 1, 2, 15, 16, 17, 31, 32, 33, 1024, 1025]
+const SMALLER: [u64; 5] = [0, 1, 16, 32, 1024]
+
+/// u G + v G = (u + v) G where the sum meets equal points, opposite ones, and infinity.
+fn groupLaw(t: *T) {
+    local u: [u64; COORDINATE] = [0; COORDINATE]
+    local v: [u64; COORDINATE] = [0; COORDINATE]
+    local got: [u64; POINT] = [0; POINT]
+    local want: [u64; POINT] = [0; POINT]
+    for id in [ECDSA_P256, ECDSA_P384, ECDSA_P521, ECDSA_SECP256K1] {
+        local c = curveOf(*id)
+        for a in SMALL {
+            small(c, &u[0], *a, false)
+            multiplyBase(c, &want[0], &u[0])
+            multiply(c, &got[0], &u[0], &c.base[0])
+            expect(t, equalPoints(c, &got[0], &want[0]) && isInfinity(c, &got[0]) == (*a == 0), "a small multiple")
+            if *a > 0 {
+                small(c, &u[0], *a, true)
+                multiplyBase(c, &want[0], &u[0])
+                multiply(c, &got[0], &u[0], &c.base[0])
+                expect(t, equalPoints(c, &got[0], &want[0]) && !isInfinity(c, &got[0]), "the order less a small number")
+            }
+            for b in SMALLER {
+                small(c, &u[0], *a, false)
+                small(c, &v[0], *b, false)
+                multiplyBoth(c, &got[0], &u[0], &v[0], &c.base[0])
+                small(c, &u[0], *a + *b, false)
+                multiplyBase(c, &want[0], &u[0])
+                expect(t, equalPoints(c, &got[0], &want[0]), "a sum")
+            }
+            if *a > 0 {
+                small(c, &u[0], *a, false)
+                small(c, &v[0], *a, true)
+                multiplyBoth(c, &got[0], &u[0], &v[0], &c.base[0])
+                expect(t, isInfinity(c, &got[0]), "opposite points")
+            }
+        }
+    }
+}
+
+/// Digits of a public scalar: each 0 or odd and small, four zeros after one, and the scalar as their sum.
+fn sparse(t: *T) {
+    local k: [u64; 9] = [0xffffffffffffffff, 0x0f0f0f0f0f0f0f0f, 0, 0xf83e07c1f83e07c1, 0x8421084210842108, 1, 0xffffffff00000000, 7, 0x1ff]
+    for n in 1..10 as usize {
+        local naf: [i8; 522] = [0; 522]
+        local length = sparseDigits(&naf[0], &k[0], n)
+        local sum: [u64; 10] = [0; 10]
+        local quiet: i32 = 0
+        local i: usize = 522
+        while i > 0 {
+            i--
+            // sum = 2 sum + d
+            local d = naf[i] as i64
+            local out: u64 = 0
+            local carry: u64 = 0
+            for j in 0..10 as usize {
+                local twice = sum[j] << 1 | out
+                out = sum[j] >> 63
+                local (limb, over) = addCarry(twice, j == 0 ? d as u64 : (d >> 63) as u64, carry)
+                sum[j] = limb
+                carry = over
+            }
+            if d != 0 {
+                expect(t, d % 2 != 0 && d >= -15 && d <= 15 && i < length, "a digit")
+                for next in i + 1..(i + 5 < 522 ? i + 5 : 522) { quiet += naf[next] != 0 ? 1 : 0 }
+            }
+        }
+        expect(t, quiet == 0, "zeros between digits")
+        expect(t, bnEqual(&sum[0], &k[0], n) && sum[n] == 0, "their sum")
+    }
+}
+
+fn refused(t: *T) {
+    local d: [u8; 66] = [0; 66]
+    local x: [u8; 66] = [0; 66]
+    local y: [u8; 66] = [0; 66]
+    local r: [u8; 66] = [0; 66]
+    local s: [u8; 66] = [0; 66]
+    local h: [u8; 32] = [7; 32]
+    local good: [u8; 66] = [0; 66]
+    for id in [ECDSA_P256, ECDSA_P384, ECDSA_P521, ECDSA_SECP256K1] {
+        local c = curveOf(*id)
+        for i in 0..c.size { good[i] = i as u8 }
+        expect(t, ecdsaKeypair(*id, &d[0], &x[0], &y[0]), "a key")
+        expect(t, ecdsaSign(*id, &d[0], &h[0], 32, &good[0], &r[0], &s[0]), "sign")
+        expect(t, ecdsaVerify(*id, &x[0], &y[0], &h[0], 32, &r[0], &s[0]), "verify")
+        bnToBytes(&c.order.m[0], c.n, &d[0], c.size)
+        expect(t, !ecdhPublicKey(*id, &d[0], &x[0], &y[0]) && !ecdsaSign(*id, &d[0], &h[0], 32, &good[0], &r[0], &s[0])
+            && !ecdsaSign(*id, &good[0], &h[0], 32, &d[0], &r[0], &s[0]), "the order is no scalar")
+        for i in 0..c.size { d[i] = 0 }
+        expect(t, !ecdhPublicKey(*id, &d[0], &x[0], &y[0]) && !ecdsaSign(*id, &d[0], &h[0], 32, &good[0], &r[0], &s[0])
+            && !ecdsaSign(*id, &good[0], &h[0], 32, &d[0], &r[0], &s[0]), "nor is 0")
+        expect(t, !ecdhShared(*id, &good[0], &d[0], &d[0], &r[0]), "(0, 0) is not on the curve")
+    }
+    expect(t, !ecdsaVerify(9, &x[0], &y[0], &h[0], 32, &r[0], &s[0]) && !ecdhPublicKey(0, &good[0], &x[0], &y[0]), "no such curve")
 }
 
 @entry fn main() -> i32 {
     local s: Suite = Suite { }
     suiteInit(&s)
-    test(&s, "P-256 verify", checks)
+    test(&s, "P-256", p256)
+    test(&s, "P-384", p384)
+    test(&s, "P-521", p521)
+    test(&s, "secp256k1", secp256k1)
+    test(&s, "RFC 6979", rfc6979)
+    test(&s, "group law", groupLaw)
+    test(&s, "digits of a public scalar", sparse)
+    test(&s, "refused input", refused)
     return suiteRun(&s)
-}
-
-fn checks(t: *T) {
-    local qx: [u8; 32] = [0; 32]
-    local qy: [u8; 32] = [0; 32]
-    local r: [u8; 32] = [0; 32]
-    local s: [u8; 32] = [0; 32]
-    unhex("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6", &qx[0], 32)
-    unhex("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299", &qy[0], 32)
-    unhex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716", &r[0], 32)
-    unhex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8", &s[0], 32)
-    local h: [u8; 32] = [0; 32]
-    sha256("sample", 6, &h[0])
-    expect(t, ecdsaVerify(1, &qx[0], &qy[0], &h[0], 32, &r[0], &s[0]), "valid signature accepted")
-    h[0] ^= 1
-    expect(t, !ecdsaVerify(1, &qx[0], &qy[0], &h[0], 32, &r[0], &s[0]), "wrong hash rejected")
-    h[0] ^= 1
-    s[31] ^= 1
-    expect(t, !ecdsaVerify(1, &qx[0], &qy[0], &h[0], 32, &r[0], &s[0]), "tampered s rejected")
 }

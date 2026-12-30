@@ -5,6 +5,7 @@
 // Encrypted keys (`ENCRYPTED PRIVATE KEY`) are not supported. The key bytes live in the `PrivKey`,
 // nothing else is allocated.
 from "x509" import Tlv, derRead, KEY_NONE, KEY_RSA, KEY_EC_P256, KEY_EC_P384
+from "../sig/rsacore" import RsaKey, RsaNumber, rsaKeyInit, rsaKeyInitPrimes
 from "std/encoding/pem" import pemNext
 
 define MAX_DER = 4608
@@ -15,6 +16,30 @@ export struct PrivKey {
     nLen: usize
     d: [u8; 512]             // RSA private exponent, or the EC private scalar (curve size, left padded)
     dLen: usize
+    // The rest of an RSA key (RFC 8017 appendix A.1.2), leading zeros removed. `pLen` is 0 when the file has no usable primes.
+    e: [u8; 16]
+    eLen: usize
+    p: [u8; 256]
+    pLen: usize
+    q: [u8; 256]
+    qLen: usize
+    dP: [u8; 256]
+    dPLen: usize
+    dQ: [u8; 256]
+    dQLen: usize
+    qInverse: [u8; 256]
+    qInverseLen: usize
+}
+
+/// Prepares the RSA key of a file for `rsaSignPkcs1With` and the like, with its primes when it has them. False when `k` is no RSA key or
+/// is malformed.
+export fn privKeyRsa(k: *PrivKey, key: *RsaKey) -> bool {
+    if k.keyType != KEY_RSA { return false }
+    if k.pLen == 0 { return rsaKeyInit(key, &k.n[0], k.nLen, &k.e[0], k.eLen, &k.d[0], k.dLen) }
+    return rsaKeyInitPrimes(key, RsaNumber { bytes: &k.n[0], len: k.nLen }, RsaNumber { bytes: &k.e[0], len: k.eLen },
+        RsaNumber { bytes: &k.p[0], len: k.pLen }, RsaNumber { bytes: &k.q[0], len: k.qLen },
+        RsaNumber { bytes: &k.dP[0], len: k.dPLen }, RsaNumber { bytes: &k.dQ[0], len: k.dQLen },
+        RsaNumber { bytes: &k.qInverse[0], len: k.qInverseLen })
 }
 
 fn same(a: *u8, b: *u8, n: usize) -> bool {
@@ -57,27 +82,34 @@ fn readInt(p: *u8, avail: usize, out: *u8, cap: usize, used: *usize) -> usize {
     return n
 }
 
-/// RSAPrivateKey (PKCS#1): SEQUENCE { version, n, e, d, p, q, dp, dq, qinv }.
+/// RSAPrivateKey (PKCS#1): SEQUENCE { version, n, e, d, p, q, dP, dQ, qInverse }.
 fn rsaFromPkcs1(der: *u8, len: usize, k: *PrivKey) -> bool {
     local seq: Tlv = Tlv { }
     if !derRead(der, len, &seq) || seq.tag != 0x30 { return false }
-    local p: usize = 0
-    local used: usize = 0
-    local ver: [u8; 4] = [0; 4]
-    if readInt(seq.body, seq.len, &ver[0], 4, &used) == 0 { return false }
-    p = used
-    local nl: usize = readInt(&seq.body[p], seq.len - p, &k.n[0], 512, &used)
-    if nl == 0 { return false }
-    p = p + used
-    local e: [u8; 16] = [0; 16]
-    if readInt(&seq.body[p], seq.len - p, &e[0], 16, &used) == 0 { return false }
-    p = p + used
-    local dl: usize = readInt(&seq.body[p], seq.len - p, &k.d[0], 512, &used)
-    if dl == 0 { return false }
-    k.nLen = nl
-    k.dLen = dl
+    local at: usize = 0
+    local version: [u8; 4] = [0; 4]
+    if nextInt(&seq, &at, &version[0], 4) == 0 { return false }
+    k.nLen = nextInt(&seq, &at, &k.n[0], 512)
+    k.eLen = nextInt(&seq, &at, &k.e[0], 16)
+    k.dLen = nextInt(&seq, &at, &k.d[0], 512)
+    if k.nLen == 0 || k.eLen == 0 || k.dLen == 0 { return false }
+    k.pLen = nextInt(&seq, &at, &k.p[0], 256)
+    k.qLen = nextInt(&seq, &at, &k.q[0], 256)
+    k.dPLen = nextInt(&seq, &at, &k.dP[0], 256)
+    k.dQLen = nextInt(&seq, &at, &k.dQ[0], 256)
+    k.qInverseLen = nextInt(&seq, &at, &k.qInverse[0], 256)
+    // d alone is enough
+    if k.qLen == 0 || k.dPLen == 0 || k.dQLen == 0 || k.qInverseLen == 0 { k.pLen = 0 }
     k.keyType = KEY_RSA
     return true
+}
+
+/// Reads the INTEGER at `at` of a SEQUENCE and moves `at` behind it; gives its length, or 0 on error, and then every later one is 0 too.
+fn nextInt(seq: *Tlv, at: *usize, out: *u8, cap: usize) -> usize {
+    local used: usize = 0
+    local n = readInt(&seq.body[*at], seq.len - *at, out, cap, &used)
+    *at = n == 0 ? seq.len : *at + used
+    return n
 }
 
 /// ECPrivateKey (SEC1): SEQUENCE { 1, OCTET STRING privateKey, [0] parameters, [1] publicKey }.

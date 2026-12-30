@@ -1,0 +1,639 @@
+// field/generate: the program that writes arm64.xl, the arithmetic of `limbs.xl` as straight assembly, one set of functions per number of
+// limbs. No module imports it. From the root of the package:
+//
+//   xlc src/field/generate.xl -M std=STD --import std -DfeatureDefaultAllocator=true -o generate && ./generate > src/field/arm64.xl
+//
+// The compiler has no carry flag to offer, so a sum of n limbs costs it three instructions a limb where `adcs` is one.
+//
+// `mul` and `umulh` leave the flags alone. A row of a product is therefore two carry chains, first the low halves and then the high ones,
+// with the next product computed between two additions of a chain.
+//
+// No branch, and no address that depends on a number: each function takes the same time for all of them.
+from "std" import String, format, print
+
+/// The register `xzr`, which reads as 0.
+const ZERO: usize = 99
+
+/// The i-th of the 28 registers a template may use: x18 belongs to the system, x29 and up to the frame.
+fn nameOf(i: usize) -> String {
+    if i == ZERO { return String("xzr") }
+    return format("x{}", i < 18 ? i : i + 1)
+}
+
+/// The functions as they are written. A register is a number, `nameOf` gives its name.
+class Lines {
+    text: String
+
+    fn init(self) { self.text = String() }
+
+    /// `op a, b`
+    fn two(self, op: str, a: usize, b: usize) {
+        self.text.append(format("{} {}, {}\n", op, nameOf(a), nameOf(b)))
+    }
+
+    /// `op a, b, c`
+    fn three(self, op: str, a: usize, b: usize, c: usize) {
+        self.text.append(format("{} {}, {}, {}\n", op, nameOf(a), nameOf(b), nameOf(c)))
+    }
+
+    /// `op a, tail`, `op a, b, tail` and `op a, b, c, tail`, for what is no register.
+    fn oneAnd(self, op: str, a: usize, tail: str) {
+        self.text.append(format("{} {}, {}\n", op, nameOf(a), tail))
+    }
+
+    fn twoAnd(self, op: str, a: usize, b: usize, tail: str) {
+        self.text.append(format("{} {}, {}, {}\n", op, nameOf(a), nameOf(b), tail))
+    }
+
+    fn threeAnd(self, op: str, a: usize, b: usize, c: usize, tail: str) {
+        self.text.append(format("{} {}, {}, {}, {}\n", op, nameOf(a), nameOf(b), nameOf(c), tail))
+    }
+
+    /// `ldr` or `str` of the word `at` behind the pointer in `base`.
+    fn word(self, op: str, a: usize, base: usize, at: usize) {
+        self.text.append(format("{} {}, [{}, #{}]\n", op, nameOf(a), nameOf(base), at * 8))
+    }
+
+    /// `ldp` or `stp` of two words.
+    fn pair(self, op: str, a: usize, b: usize, base: usize, at: usize) {
+        self.text.append(format("{} {}, {}, [{}, #{}]\n", op, nameOf(a), nameOf(b), nameOf(base), at * 8))
+    }
+
+    /// The first `count` words behind the pointer in `base` into the registers from `first` on.
+    fn load(self, first: usize, count: usize, base: usize) {
+        for i in 0..count / 2 { self.pair("ldp", first + 2 * i, first + 2 * i + 1, base, 2 * i) }
+        if count % 2 == 1 { self.word("ldr", first + count - 1, base, count - 1) }
+    }
+
+    /// `count` registers from `first` on into the words behind x0.
+    fn store(self, first: usize, count: usize) {
+        for i in 0..count / 2 { self.pair("stp", first + 2 * i, first + 2 * i + 1, 0, 2 * i) }
+        if count % 2 == 1 { self.word("str", first + count - 1, 0, count - 1) }
+    }
+
+    /// Starts a function. What `parameters` names is in x0, x1 and so on.
+    fn open(self, name: String, parameters: str) {
+        self.text.append(format("\n@noinline export fn {}({}) {{\n    __builtin_asm(\"\"\"\n", name, parameters))
+    }
+
+    /// Ends the function: `operands` for its parameters, and the registers from `first` up to `end`, which the lines write.
+    fn close(self, operands: str, first: usize, end: usize) {
+        self.text.append(format("\"\"\", {}", operands))
+        for i in first..end { self.text.append(format(", clobber(\"{}\")", nameOf(i))) }
+        self.text.append(")\n}\n")
+    }
+}
+
+/// a * b for a in registers from `a` on and b behind the pointer in x2: a row for each limb of b. Limb k of the product is in register
+/// w + k % wide; with room for n + 1 limbs only, a finished one goes to memory behind x0. Writes two more registers from `t` on.
+fn productRows(l: *Lines, n: usize, a: usize, w: usize, wide: usize, t: usize) {
+    local digit = t + 1
+    for i in 0..n {
+        l.word("ldr", digit, 2, i)
+        for j in 0..n {
+            local at = w + (i + j) % wide
+            if i == 0 {
+                l.three("mul", at, a + j, digit)
+            } else {
+                l.three("mul", t, a + j, digit)
+                l.three(j == 0 ? "adds" : "adcs", at, at, t)
+            }
+        }
+        if i > 0 { l.three("adc", w + (i + n) % wide, ZERO, ZERO) }
+        for j in 0..n {
+            local at = w + (i + j + 1) % wide
+            l.three("umulh", t, a + j, digit)
+            l.three(j == 0 ? "adds" : j == n - 1 ? "adc" : "adcs", at, i == 0 && j == n - 1 ? ZERO : at, t)
+        }
+        if wide < 2 * n { l.word("str", w + i % wide, 0, i) }
+    }
+}
+
+/// a^2 for a in registers from `a` on: the products of two different limbs once, then doubled, with the squares added in the same pass.
+/// Limb k of the square goes to register w + k when `stay` is set, else to memory behind x0, from fewer registers. Writes four more
+/// registers from `t` on.
+fn squareRows(l: *Lines, n: usize, a: usize, w: usize, stay: bool, t: usize) {
+    local wide = stay ? 2 * n : n
+    for i in 0..n - 1 {
+        for j in i + 1..n {
+            local at = w + (i + j) % wide
+            if i == 0 {
+                l.three("mul", at, a, a + j)
+            } else {
+                l.three("mul", t, a + i, a + j)
+                l.three(j == i + 1 ? "adds" : "adcs", at, at, t)
+            }
+        }
+        if i > 0 { l.three("adc", w + (i + n) % wide, ZERO, ZERO) }
+        for j in i + 1..n {
+            local at = w + (i + j + 1) % wide
+            local op = j == i + 1 ? "adds" : "adcs"
+            if j == n - 1 { op = i + 2 == n ? "add" : "adc" }
+            l.three("umulh", t, a + i, a + j)
+            l.three(op, at, i == 0 && j == n - 1 ? ZERO : at, t)
+        }
+        if !stay {
+            l.word("str", w + (2 * i + 1) % wide, 0, 2 * i + 1)
+            l.word("str", w + (2 * i + 2) % wide, 0, 2 * i + 2)
+        }
+    }
+    // The lowest and the highest limb of that sum are 0.
+    local high = t + 1
+    local twice = t + 2
+    local before = t + 3
+    for i in 0..n {
+        local even = w + (2 * i) % wide
+        local odd = w + (2 * i + 1) % wide
+        if !stay {
+            if i > 0 { l.word("ldr", even, 0, 2 * i) }
+            if i < n - 1 { l.word("ldr", odd, 0, 2 * i + 1) }
+        }
+        l.three("mul", t, a + i, a + i)
+        l.three("umulh", high, a + i, a + i)
+        if i > 0 {
+            l.threeAnd("extr", twice, even, before, "#63")
+            l.three("adcs", t, t, twice)
+        }
+        l.threeAnd("extr", twice, i == n - 1 ? ZERO : odd, i == 0 ? ZERO : even, "#63")
+        if i < n - 1 { l.two("mov", before, odd) }
+        l.three(i == 0 ? "adds" : "adcs", stay ? odd : high, high, twice)
+        if stay {
+            l.two("mov", even, t)
+        } else {
+            l.pair("stp", t, high, 0, 2 * i)
+        }
+    }
+}
+
+/// Row i of a Montgomery reduction, over a window of `wide` registers from `w` on: adds the multiple of m that makes the lowest limb 0.
+/// m is in registers from `m` on, and `low` has -1/m mod 2^64. Writes three more registers from `t` on; the last holds the carry.
+fn reductionRow(l: *Lines, n: usize, m: usize, low: usize, w: usize, wide: usize, i: usize, t: usize) {
+    local q = t + 1
+    local over = t + 2
+    local first = w + i % wide
+    local top = w + (i + n) % wide
+    l.three("mul", q, first, low)
+    // The lowest sum is 0 mod 2^64, so it carries exactly when the limb was not 0.
+    l.oneAnd("cmp", first, "#1")
+    for j in 1..n {
+        local at = w + (i + j) % wide
+        l.three("mul", t, m + j, q)
+        l.three("adcs", at, at, t)
+    }
+    l.three("adcs", top, top, i == 0 ? ZERO : over)
+    l.three("adc", over, ZERO, ZERO)
+    for j in 0..n {
+        local at = w + (i + j + 1) % wide
+        l.three("umulh", t, m + j, q)
+        l.three(j == 0 ? "adds" : "adcs", at, at, t)
+    }
+    l.three("adc", over, over, ZERO)
+}
+
+/// Stores behind x0 the number in the window that starts at `w + first`, with `over` above it, less m when it is not below m. The registers
+/// of m are written.
+fn lastSubtraction(l: *Lines, n: usize, w: usize, first: usize, wide: usize, m: usize, over: usize) {
+    for j in 0..n { l.three(j == 0 ? "subs" : "sbcs", m + j, w + (first + j) % wide, m + j) }
+    l.three("sbcs", ZERO, over, ZERO)
+    for j in 0..n { l.threeAnd("csel", m + j, m + j, w + (first + j) % wide, "cs") }
+    l.store(m, n)
+}
+
+/// productN and squareN: the double-length numbers, into memory.
+fn wideNumbers(l: *Lines, n: usize) {
+    l.open(format("product{}", n), "r: *u64, a: *u64, b: *u64")
+    l.load(3, n, 1)
+    productRows(l, n, 3, 3 + n, n + 1, 4 + 2 * n)
+    for j in n..2 * n { l.word("str", 3 + n + j % (n + 1), 0, j) }
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b", 3, 6 + 2 * n)
+
+    l.open(format("square{}", n), "r: *u64, a: *u64")
+    l.load(2, n, 1)
+    squareRows(l, n, 2, 2 + n, false, 2 + 2 * n)
+    l.close("in(\"x0\") r, in(\"x1\") a", 2, 6 + 2 * n)
+}
+
+/// reductionN: r = t[2n] / 2^(64n) mod m for a number t < 2^(64n) m in memory.
+fn reduction(l: *Lines, n: usize) {
+    local m: usize = 4
+    local w = m + n
+    local t = w + n + 1
+    l.open(format("reduction{}", n), "r: *u64, t: *u64, m: *u64, low: u64")
+    l.load(m, n, 2)
+    l.load(w, n, 1)
+    for i in 0..n {
+        l.word("ldr", w + (i + n) % (n + 1), 1, n + i)
+        reductionRow(l, n, m, 3, w, n + 1, i, t)
+    }
+    lastSubtraction(l, n, w, n, n + 1, m, t + 2)
+    l.close("in(\"x0\") r, in(\"x1\") t, in(\"x2\") m, in(\"x3\") low", 4, t + 3)
+}
+
+/// montgomeryN and montgomerySquareN: product and reduction in one, without a detour through memory.
+fn montgomery(l: *Lines, n: usize) {
+    local a: usize = 5
+    local w = a + n
+    local t = w + 2 * n
+    l.open(format("montgomery{}", n), "r: *u64, a: *u64, b: *u64, m: *u64, low: u64")
+    l.load(a, n, 1)
+    productRows(l, n, a, w, 2 * n, t)
+    l.load(a, n, 3)
+    for i in 0..n { reductionRow(l, n, a, 4, w, 2 * n, i, t) }
+    lastSubtraction(l, n, w, n, 2 * n, a, t + 2)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b, in(\"x3\") m, in(\"x4\") low", 5, t + 3)
+
+    a = 4
+    w = a + n
+    t = w + 2 * n
+    l.open(format("montgomerySquare{}", n), "r: *u64, a: *u64, m: *u64, low: u64")
+    l.load(a, n, 1)
+    squareRows(l, n, a, w, true, t)
+    l.load(a, n, 2)
+    for i in 0..n { reductionRow(l, n, a, 3, w, 2 * n, i, t) }
+    lastSubtraction(l, n, w, n, 2 * n, a, t + 2)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") m, in(\"x3\") low", 4, t + 4)
+}
+
+/// sumN and differenceN: r = a + b mod m and r = a - b mod m for a, b < m.
+fn sums(l: *Lines, n: usize) {
+    local m: usize = 4
+    local a = m + n
+    local over = a + n
+    l.open(format("sum{}", n), "r: *u64, a: *u64, b: *u64, m: *u64")
+    l.load(a, n, 1)
+    l.load(m, n, 2)
+    for j in 0..n { l.three(j == 0 ? "adds" : "adcs", a + j, a + j, m + j) }
+    l.three("adc", over, ZERO, ZERO)
+    l.load(m, n, 3)
+    lastSubtraction(l, n, a, 0, n, m, over)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b, in(\"x3\") m", 4, over + 1)
+
+    l.open(format("difference{}", n), "r: *u64, a: *u64, b: *u64, m: *u64")
+    l.load(a, n, 1)
+    l.load(m, n, 2)
+    for j in 0..n { l.three(j == 0 ? "subs" : "sbcs", a + j, a + j, m + j) }
+    l.oneAnd("csetm", over, "cc")
+    l.load(m, n, 3)
+    for j in 0..n { l.three("and", m + j, m + j, over) }
+    for j in 0..n { l.three(j == 0 ? "adds" : "adcs", a + j, a + j, m + j) }
+    l.store(a, n)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b, in(\"x3\") m", 4, over + 1)
+}
+
+/// The product and the square of four limbs, whose eight limbs `tail` turns into the four of the result. They are in the registers from 7
+/// on; 3 to 6 and 15 are free then.
+fn fourLimbs(l: *Lines, name: str, tail: fn(*Lines)) {
+    l.open(format("product{}", name), "r: *u64, a: *u64, b: *u64")
+    l.load(3, 4, 1)
+    productRows(l, 4, 3, 7, 8, 15)
+    tail(l)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b", 3, 17)
+
+    l.open(format("square{}", name), "r: *u64, a: *u64")
+    l.load(3, 4, 1)
+    squareRows(l, 4, 3, 7, true, 15)
+    tail(l)
+    l.close("in(\"x0\") r, in(\"x1\") a", 3, 19)
+}
+
+/// The Montgomery reduction for the prime of P-256, p = 2^256 - 2^224 + 2^192 + 2^96 - 1. As p is -1 mod 2^64, the multiple to add is the
+/// lowest limb q itself, and what is left above that limb is q (p + 1) / 2^64 = q 2^32 + 2^128 (q 2^64 - q 2^32 + q): shifts, no product.
+fn reduceP256(l: *Lines) {
+    local w: usize = 7
+    local low: usize = 3
+    local high: usize = 4
+    local third: usize = 5
+    local fourth: usize = 6
+    for i in 0..4 as usize {
+        local q = w + i
+        l.twoAnd("lsl", low, q, "#32")
+        l.twoAnd("lsr", high, q, "#32")
+        l.three("subs", third, q, low)
+        l.three("sbc", fourth, q, high)
+        l.three("adds", w + (i + 1) % 4, w + (i + 1) % 4, low)
+        l.three("adcs", w + (i + 2) % 4, w + (i + 2) % 4, high)
+        l.three("adcs", w + (i + 3) % 4, w + (i + 3) % 4, third)
+        l.three("adc", q, fourth, ZERO)
+    }
+    for i in 0..4 as usize { l.three(i == 0 ? "adds" : "adcs", w + i, w + i, w + 4 + i) }
+    l.three("adc", 15, ZERO, ZERO)
+    // The limbs of p are 2^64 - 1, 2^32 - 1, 0 and 2^64 - 2^32 + 1. To take the first away is to add 1 and to borrow when that does not
+    // carry.
+    l.oneAnd("mov", third, "#0xffffffff")
+    l.three("sub", fourth, ZERO, third)
+    l.twoAnd("adds", low, w, "#1")
+    l.three("sbcs", high, w + 1, third)
+    l.three("sbcs", third, w + 2, ZERO)
+    l.three("sbcs", fourth, w + 3, fourth)
+    l.three("sbcs", ZERO, 15, ZERO)
+    for i in 0..4 as usize { l.threeAnd("csel", low + i, low + i, w + i, "cs") }
+    l.store(low, 4)
+}
+
+/// Brings the eight limbs below 2^256, mod 2^255 - 19: the upper four count 38 times.
+fn fold25519(l: *Lines) {
+    local w: usize = 7
+    local by: usize = 3
+    local t: usize = 4
+    local top: usize = 5
+    l.oneAnd("mov", by, "#38")
+    for i in 0..4 as usize {
+        l.three("mul", t, w + 4 + i, by)
+        l.three(i == 0 ? "adds" : "adcs", w + i, w + i, t)
+    }
+    l.three("adc", top, ZERO, ZERO)
+    for i in 0..3 as usize {
+        l.three("umulh", t, w + 4 + i, by)
+        l.three(i == 0 ? "adds" : "adcs", w + 1 + i, w + 1 + i, t)
+    }
+    l.three("umulh", t, w + 7, by)
+    l.three("adc", top, top, t)
+    l.three("mul", t, top, by)
+    addSmall(l, t, by)
+}
+
+/// Adds register `t` to the four limbs from register 7 on and stores them; a carry out of the top counts 38, which is in `by`.
+fn addSmall(l: *Lines, t: usize, by: usize) {
+    for i in 0..4 as usize { l.three(i == 0 ? "adds" : "adcs", 7 + i, 7 + i, i == 0 ? t : ZERO) }
+    l.threeAnd("csel", t, by, ZERO, "cs")
+    l.three("add", 7, 7, t)
+    l.store(7, 4)
+}
+
+/// sum25519 and difference25519, for numbers below 2^256.
+fn sums25519(l: *Lines) {
+    l.open(String("sum25519"), "r: *u64, a: *u64, b: *u64")
+    l.load(7, 4, 1)
+    l.load(11, 4, 2)
+    for i in 0..4 as usize { l.three(i == 0 ? "adds" : "adcs", 7 + i, 7 + i, 11 + i) }
+    l.oneAnd("mov", 3, "#38")
+    l.threeAnd("csel", 4, 3, ZERO, "cs")
+    addSmall(l, 4, 3)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b", 3, 15)
+
+    l.open(String("difference25519"), "r: *u64, a: *u64, b: *u64")
+    l.load(7, 4, 1)
+    l.load(11, 4, 2)
+    for i in 0..4 as usize { l.three(i == 0 ? "subs" : "sbcs", 7 + i, 7 + i, 11 + i) }
+    l.oneAnd("mov", 3, "#38")
+    l.threeAnd("csel", 4, 3, ZERO, "cc")
+    for i in 0..4 as usize { l.three(i == 0 ? "subs" : "sbcs", 7 + i, 7 + i, i == 0 ? 4 : ZERO) }
+    l.threeAnd("csel", 4, 3, ZERO, "cc")
+    l.three("sub", 7, 7, 4)
+    l.store(7, 4)
+    l.close("in(\"x0\") r, in(\"x1\") a, in(\"x2\") b", 3, 15)
+}
+
+/// fold521: r = t[18] mod p for p = 2^521 - 1 and t <= (p - 1)^2. The bits from 521 on count once more at the bottom. With 1 added, the
+/// sum of the two halves reaches 2^521 exactly when it is p or more; else the 1 is taken back.
+fn fold521(l: *Lines) {
+    local low: usize = 2
+    local above: usize = 11
+    local next: usize = 12
+    local t: usize = 13
+    local mask: usize = 14
+    l.open(String("fold521"), "r: *u64, t: *u64")
+    l.load(low, 9, 1)
+    l.two("mov", above, low + 8)
+    l.oneAnd("mov", mask, "#0x1ff")
+    l.three("and", low + 8, low + 8, mask)
+    l.two("cmp", above, above)                                  // the carry in
+    for i in 0..9 as usize {
+        l.word("ldr", next, 1, 9 + i)
+        l.threeAnd("extr", t, next, above, "#9")
+        l.three("adcs", low + i, low + i, t)
+        l.two("mov", above, next)
+    }
+    l.twoAnd("lsr", t, low + 8, "#9")
+    l.three("and", low + 8, low + 8, mask)
+    l.oneAnd("cmp", t, "#1")                                    // borrows when bit 521 is clear
+    for i in 0..9 as usize { l.three("sbcs", low + i, low + i, ZERO) }
+    l.store(low, 9)
+    l.close("in(\"x0\") r, in(\"x1\") t", 2, 15)
+}
+
+/// addProduct8: r[n] += a[n] * b[8], for an n that is a multiple of 8, with the eight limbs of `carry` added at the bottom; what goes above r
+/// is left there. A round takes eight limbs of a and all of b, and finds eight limbs of the sum, which stay in registers until they are
+/// complete.
+fn longRows(l: *Lines) {
+    const COUNT: usize = 2
+    const LIMBS: usize = 5
+    const SUM: usize = 13                                       // nine limbs, from limb i on in row i
+    const T: usize = 22
+    const DIGIT: usize = 23
+    l.open(String("addProduct8"), "r: *u64, a: *u64, n: usize, b: *u64, carry: *u64")
+    l.load(SUM, 8, 4)
+    l.text.append("1:\n")
+    l.load(LIMBS, 8, 1)
+    for i in 0..4 as usize {
+        l.pair("ldp", T, DIGIT, 0, 2 * i)
+        l.three(i == 0 ? "adds" : "adcs", SUM + 2 * i, SUM + 2 * i, T)
+        l.three("adcs", SUM + 2 * i + 1, SUM + 2 * i + 1, DIGIT)
+    }
+    l.three("adc", SUM + 8, ZERO, ZERO)
+    for i in 0..8 as usize {
+        l.word("ldr", DIGIT, 3, i)
+        for j in 0..8 as usize {
+            local at = SUM + (i + j) % 9
+            l.three("mul", T, LIMBS + j, DIGIT)
+            l.three(j == 0 ? "adds" : "adcs", at, at, T)
+        }
+        l.three("adc", SUM + (i + 8) % 9, SUM + (i + 8) % 9, ZERO)
+        for j in 0..8 as usize {
+            local at = SUM + (i + j + 1) % 9
+            l.three("umulh", T, LIMBS + j, DIGIT)
+            l.three(j == 0 ? "adds" : "adcs", at, at, T)
+        }
+        l.word("str", SUM + i, 0, i)
+        // r and `carry` together may push the sum of a row one bit above nine limbs; that bit is where the next row starts its top limb.
+        if i < 7 { l.three("adc", SUM + i, ZERO, ZERO) }
+    }
+    // Limbs 8 to 15 are in registers 8 and 0 to 6 of the nine; they go to 0 to 7 for the next round.
+    for i in 0..7 as usize { l.two("mov", SUM + 7 - i, SUM + 6 - i) }
+    l.two("mov", SUM, SUM + 8)
+    l.twoAnd("add", 0, 0, "#64")
+    l.twoAnd("add", 1, 1, "#64")
+    l.twoAnd("subs", COUNT, COUNT, "#8")
+    l.text.append("b.ne 1b\n")
+    for i in 0..4 as usize { l.pair("stp", SUM + 2 * i, SUM + 2 * i + 1, 4, 2 * i) }
+    l.close("inout(\"x0\") r, inout(\"x1\") a, inout(\"x2\") n, in(\"x3\") b, in(\"x4\") carry", 5, 24)
+
+    // reduce8: the q[8] for which t[8] + q m[8] is 0 mod 2^512 takes the place of t, and the upper half of that sum goes to `carry`.
+    const M: usize = 4
+    const W: usize = 12
+    l.open(String("reduce8"), "t: *u64, m: *u64, low: u64, carry: *u64")
+    l.load(M, 8, 1)
+    l.load(W, 8, 0)
+    for i in 0..8 as usize {
+        l.two("mov", W + (i + 8) % 9, ZERO)
+        reductionRow(l, 8, M, 2, W, 9, i, W + 9)
+        l.word("str", W + 10, 0, i)
+    }
+    for i in 0..8 as usize { l.word("str", W + (i + 8) % 9, 3, i) }
+    l.close("in(\"x0\") t, in(\"x1\") m, in(\"x2\") low, in(\"x3\") carry", M, W + 12)
+}
+
+/// The loops over eight limbs that go with the rows: r = a + b, r = 2 r + a, and r = a less m when that is not negative. n is a multiple
+/// of 8. A carry waits in a register between two rounds.
+fn eightAtATime(l: *Lines) {
+    // r = a + b + the carry in `over`, which is that of the sum then
+    l.open(String("addLimbs"), "r: *u64, a: *u64, b: *u64, n: usize, over: *u64")
+    l.word("ldr", 5, 4, 0)
+    l.text.append("1:\n")
+    l.oneAnd("cmp", 5, "#1")
+    for i in 0..4 as usize {
+        l.pair("ldp", 6, 7, 1, 2 * i)
+        l.pair("ldp", 8, 9, 2, 2 * i)
+        l.three("adcs", 6, 6, 8)
+        l.three("adcs", 7, 7, 9)
+        l.pair("stp", 6, 7, 0, 2 * i)
+    }
+    l.oneAnd("cset", 5, "cs")
+    for pointer in 0..3 as usize { l.twoAnd("add", pointer, pointer, "#64") }
+    l.twoAnd("subs", 3, 3, "#8")
+    l.text.append("b.ne 1b\n")
+    l.word("str", 5, 4, 0)
+    l.close("inout(\"x0\") r, inout(\"x1\") a, inout(\"x2\") b, inout(\"x3\") n, in(\"x4\") over", 5, 10)
+
+    // The bit that a limb loses goes into the next one.
+    l.open(String("doubleAndAdd"), "r: *u64, a: *u64, n: usize")
+    l.two("mov", 3, ZERO)
+    l.two("mov", 4, ZERO)
+    l.text.append("1:\n")
+    l.oneAnd("cmp", 3, "#1")
+    for i in 0..4 as usize {
+        l.pair("ldp", 5, 6, 0, 2 * i)
+        l.pair("ldp", 7, 8, 1, 2 * i)
+        l.threeAnd("extr", 9, 5, 4, "#63")
+        l.threeAnd("extr", 10, 6, 5, "#63")
+        l.two("mov", 4, 6)
+        l.three("adcs", 9, 9, 7)
+        l.three("adcs", 10, 10, 8)
+        l.pair("stp", 9, 10, 0, 2 * i)
+    }
+    l.oneAnd("cset", 3, "cs")
+    for pointer in 0..2 as usize { l.twoAnd("add", pointer, pointer, "#64") }
+    l.twoAnd("subs", 2, 2, "#8")
+    l.text.append("b.ne 1b\n")
+    l.close("inout(\"x0\") r, inout(\"x1\") a, inout(\"x2\") n", 3, 11)
+
+    // `over` is the limb above a. First whether m fits into a, then m or 0 is taken away.
+    l.open(String("subtractLimbs"), "r: *u64, a: *u64, over: u64, m: *u64, n: usize")
+    l.two("mov", 5, 1)
+    l.two("mov", 6, 3)
+    l.two("mov", 7, 4)
+    l.oneAnd("mov", 8, "#1")                                    // 1 while there is no borrow
+    l.text.append("1:\n")
+    l.oneAnd("cmp", 8, "#1")
+    for i in 0..4 as usize {
+        l.pair("ldp", 9, 10, 5, 2 * i)
+        l.pair("ldp", 11, 12, 6, 2 * i)
+        l.three("sbcs", ZERO, 9, 11)
+        l.three("sbcs", ZERO, 10, 12)
+    }
+    l.oneAnd("cset", 8, "cs")
+    l.twoAnd("add", 5, 5, "#64")
+    l.twoAnd("add", 6, 6, "#64")
+    l.twoAnd("subs", 7, 7, "#8")
+    l.text.append("b.ne 1b\n")
+    l.three("orr", 8, 8, 2)
+    l.three("sub", 8, ZERO, 8)                                  // the mask
+    l.oneAnd("mov", 5, "#1")
+    l.text.append("2:\n")
+    l.oneAnd("cmp", 5, "#1")
+    for i in 0..4 as usize {
+        l.pair("ldp", 9, 10, 1, 2 * i)
+        l.pair("ldp", 11, 12, 3, 2 * i)
+        l.three("and", 11, 11, 8)
+        l.three("and", 12, 12, 8)
+        l.three("sbcs", 9, 9, 11)
+        l.three("sbcs", 10, 10, 12)
+        l.pair("stp", 9, 10, 0, 2 * i)
+    }
+    l.oneAnd("cset", 5, "cs")
+    for pointer in 0..4 as usize { if pointer != 2 { l.twoAnd("add", pointer, pointer, "#64") } }
+    l.twoAnd("subs", 4, 4, "#8")
+    l.text.append("b.ne 2b\n")
+    l.close("inout(\"x0\") r, inout(\"x1\") a, in(\"x2\") over, inout(\"x3\") m, inout(\"x4\") n", 5, 13)
+}
+
+/// pick8, pick4 and pick2: r = entry `index` of `count`, for as many limbs of an entry, which are `stride` bytes apart. Reads all of them.
+fn picks(l: *Lines) {
+    for width in [8, 4, 2] {
+        local n = *width as usize / 2
+        l.open(format("pick{}", *width), "r: *u64, table: *u64, count: usize, index: u64, stride: usize")
+        // v0 counts the entries by v2, v1 is the index, v3 the mask; v4 on hold the result and v16 on an entry.
+        l.text.append("movi v0.2d, #0\nmov x5, #1\ndup v2.2d, x5\ndup v1.2d, x3\n")
+        for i in 0..n { l.text.append(format("movi v{}.2d, #0\n", 4 + i)) }
+        l.text.append("1:\ncmeq v3.2d, v0.2d, v1.2d\nadd v0.2d, v0.2d, v2.2d\n")
+        for i in 0..n / 2 { l.text.append(format("ldp q{}, q{}, [x1, #{}]\n", 16 + 2 * i, 17 + 2 * i, 32 * i)) }
+        if n == 1 { l.text.append("ldr q16, [x1]\n") }
+        for i in 0..n { l.text.append(format("and v{}.16b, v{}.16b, v3.16b\n", 16 + i, 16 + i)) }
+        for i in 0..n { l.text.append(format("orr v{}.16b, v{}.16b, v{}.16b\n", 4 + i, 4 + i, 16 + i)) }
+        l.text.append("add x1, x1, x4\nsubs x2, x2, #1\nb.ne 1b\n")
+        for i in 0..n / 2 { l.text.append(format("stp q{}, q{}, [x0, #{}]\n", 4 + 2 * i, 5 + 2 * i, 32 * i)) }
+        if n == 1 { l.text.append("str q4, [x0]\n") }
+        l.text.append("\"\"\", in(\"x0\") r, inout(\"x1\") table, inout(\"x2\") count, in(\"x3\") index, in(\"x4\") stride, clobber(\"x5\")")
+        for i in 0..4 { l.text.append(format(", clobber(\"v{}\")", i)) }
+        for i in 0..n { l.text.append(format(", clobber(\"v{}\"), clobber(\"v{}\")", 4 + i, 16 + i)) }
+        l.text.append(")\n}\n")
+    }
+}
+
+/// divisionSteps: the loop of `steps` in invert.xl. s holds u, v, q, r and delta. The flags say "ne" when f and g change places.
+fn divisionSteps(l: *Lines) {
+    const DELTA: usize = 3
+    const ONE: usize = 9
+    const ODD: usize = 10
+    const TERM: usize = 11
+    l.open(String("divisionSteps"), "s: *i64, f: i64, g: i64")
+    l.word("ldr", DELTA, 0, 4)
+    for i in 0..4 as usize { l.oneAnd("mov", 4 + i, i == 0 || i == 3 ? "#1" : "#0") }
+    l.oneAnd("mov", 8, "#62")
+    l.oneAnd("mov", ONE, "#1")
+    l.text.append("1:\n")
+    l.three("and", ODD, 2, ONE)
+    l.three("sub", ODD, ZERO, ODD)
+    l.two("cmp", DELTA, ZERO)
+    l.threeAnd("csel", TERM, ODD, ZERO, "gt")                   // delta > 0 counts for an odd g only
+    l.two("cmp", TERM, ZERO)
+    for column in 0..3 as usize {
+        local f: usize = column == 0 ? 1 : 3 + column
+        local g: usize = column == 0 ? 2 : 5 + column
+        l.threeAnd("csneg", TERM, f, f, "eq")
+        l.threeAnd("csel", f, g, f, "ne")
+        l.three("and", TERM, TERM, ODD)
+        l.three("add", g, g, TERM)
+    }
+    l.twoAnd("lsr", 2, 2, "#1")                              // the upper bits do not count
+    l.three("add", 4, 4, 4)
+    l.three("add", 5, 5, 5)
+    l.threeAnd("csneg", DELTA, DELTA, DELTA, "eq")
+    l.twoAnd("add", DELTA, DELTA, "#1")
+    l.twoAnd("subs", 8, 8, "#1")
+    l.text.append("b.ne 1b\n")
+    l.pair("stp", 4, 5, 0, 0)
+    l.pair("stp", 6, 7, 0, 2)
+    l.word("str", DELTA, 0, 4)
+    l.close("in(\"x0\") s, inout(\"x1\") f, inout(\"x2\") g", 3, 12)
+}
+
+@entry fn main() -> i32 {
+    local l = Lines()
+    l.text.append("// field/arm64: the arithmetic of `limbs.xl` in arm64 assembly. generate.xl writes this file: change that, not this.\n")
+    for n in 4..=6 as usize { if n != 5 { montgomery(&l, n) } }
+    for n in 7..=9 as usize { wideNumbers(&l, n) }
+    reduction(&l, 7)
+    reduction(&l, 9)
+    for n in 4..=9 as usize { if n != 5 && n != 8 { sums(&l, n) } }
+    fourLimbs(&l, "P256", reduceP256)
+    fourLimbs(&l, "25519", fold25519)
+    sums25519(&l)
+    fold521(&l)
+    longRows(&l)
+    eightAtATime(&l)
+    picks(&l)
+    divisionSteps(&l)
+    print("{}", &l.text)
+    return 0
+}
